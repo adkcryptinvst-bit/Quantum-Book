@@ -1,0 +1,1 @@
+{"type":"book_delta","instrumentId":"binance:spot:BTCUSDT","specVersion":1,"eventTimeUs":1796169600140000,"publishTimeUs":1796169600140000,"recvTimeUs":1796169600150000,"recvSeq":8,"source":"ws","bookKind":"diff","firstUpdateId":70000001,"lastUpdateId":70000003,"bids":[["59670.00","0.50000"]],"asks":[["59670.01","0"]]}

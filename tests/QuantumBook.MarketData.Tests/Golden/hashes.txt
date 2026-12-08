@@ -1,0 +1,15 @@
+# Хэш детерминизма (RunHasher, xxHash64 канонической двоичной записи) вывода каждого эталона.
+# Записан на Linux; CI на Windows обязан получить тот же. Менять только вместе с форматом CanonicalBinary или эталоном.
+binance-perp-aggtrade 3fe08973db33be04
+binance-perp-depth a646fc1e06da91e2
+binance-perp-depth-snapshot 10f7b1e8984a92cb
+binance-perp-markprice 22807b2cb258a08b
+binance-perp-forceorder 88e24b8f8f9ad14f
+binance-spot-trade f47aa500df2a8b16
+binance-spot-depth 822d7bf1cfd6f4d6
+binance-spot-depth-snapshot ef96898a8481b6b1
+bybit-perp-trade 73969778c3839816
+bybit-perp-orderbook 619fa1d3544e1bc7
+bybit-perp-orderbook-rest f12bdb41a4011a93
+bybit-perp-liquidation 071af11321118128
+bybit-perp-ticker 02b44f61fbcae2fe

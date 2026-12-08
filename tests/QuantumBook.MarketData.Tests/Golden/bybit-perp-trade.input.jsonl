@@ -1,0 +1,3 @@
+{"recvTimeUs":1796169600171204,"recvSeq":43,"source":"ws","frame":{"topic":"publicTrade.BTCUSDT","type":"snapshot","ts":1796169600125,"data":[{"T":1796169600123,"s":"BTCUSDT","S":"Buy","v":"0.004","p":"59670.10","L":"PlusTick","i":"0f2c7d0e-5e1a-5b8e-9a44-3f0d4c2b1a77","BT":false,"seq":412345678901},{"T":1796169600123,"s":"BTCUSDT","S":"Sell","v":"1.250","p":"59670.00","L":"MinusTick","i":"6b1e2d3c-0000-5b8e-9a44-3f0d4c2b1a78","BT":true,"RPI":true,"seq":412345678901}]}}
+{"recvTimeUs":1796169600000100,"recvSeq":44,"source":"ws","frame":{"success":true,"ret_msg":"","conn_id":"c0ffee","op":"subscribe"}}
+{"recvTimeUs":1796169600300000,"recvSeq":45,"source":"ws","frame":{"topic":"publicTrade.ETHUSDT","type":"snapshot","ts":1796169600290,"data":[]}}

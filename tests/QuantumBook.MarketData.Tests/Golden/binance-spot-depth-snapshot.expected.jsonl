@@ -1,0 +1,1 @@
+{"type":"book_snapshot","instrumentId":"binance:spot:BTCUSDT","specVersion":1,"eventTimeUs":1796169600100000,"recvTimeUs":1796169600100000,"recvSeq":2,"source":"rest","bookKind":"diff","firstUpdateId":70000002,"lastUpdateId":70000002,"depthLimit":5000,"isReset":false,"bids":[["59670.00","0.40000"]],"asks":[["59670.01","1.00000"]]}

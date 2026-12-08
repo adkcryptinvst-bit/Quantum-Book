@@ -1,0 +1,1 @@
+{"type":"trade","instrumentId":"binance:spot:BTCUSDT","specVersion":1,"eventTimeUs":1796169600041000,"publishTimeUs":1796169600041123,"recvTimeUs":1796169600050000,"recvSeq":7,"source":"ws","tradeId":"5123456789","venueSeq":5123456789,"price":"59670.01","qty":"0.00150","aggressor":"sell","isAggregate":false}

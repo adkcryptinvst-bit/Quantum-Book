@@ -1,0 +1,1 @@
+{"type":"liquidation","instrumentId":"bybit:linear_perp:BTCUSDT","specVersion":1,"eventTimeUs":1796169601000000,"publishTimeUs":1796169601400000,"recvTimeUs":1796169601420000,"recvSeq":47,"source":"ws","liquidatedSide":"long","price":"59512.3","qty":"0.500","priceKind":"bankruptcy","completeness":"full"}

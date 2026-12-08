@@ -1,0 +1,2 @@
+{"recvTimeUs":1796169601200000,"recvSeq":48,"source":"ws","frame":{"e":"forceOrder","E":1796169601010,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","f":"IOC","q":"0.120","p":"59480.0","ap":"59500.00","X":"FILLED","l":"0.120","z":"0.120","T":1796169601000}}}
+{"recvTimeUs":1796169602100000,"recvSeq":49,"source":"ws","frame":{"e":"forceOrder","E":1796169602010,"o":{"s":"BTCUSDT","S":"BUY","o":"LIMIT","f":"IOC","q":"0.050","p":"59490.0","ap":"59500.04","X":"NEW","l":"0.000","z":"0.000","T":1796169602000}}}
