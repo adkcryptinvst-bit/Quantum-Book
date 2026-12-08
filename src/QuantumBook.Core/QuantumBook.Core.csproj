@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Чистая логика без интерфейса: профиль владельца, пароль, попытки входа, автоблокировка. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>QuantumBook.Core</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="QuantumBook.Core.Tests" />
+  </ItemGroup>
+</Project>

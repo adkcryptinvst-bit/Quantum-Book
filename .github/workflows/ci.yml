@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Сборка, тесты, публикация (Windows)
+    runs-on: windows-latest
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Восстановление пакетов
+        run: dotnet restore QuantumBook.sln
+
+      - name: Сборка
+        run: dotnet build QuantumBook.sln -c Release --no-restore
+
+      - name: Тесты
+        run: dotnet test --project tests/QuantumBook.Core.Tests/QuantumBook.Core.Tests.csproj -c Release --no-build
+
+      - name: Публикация приложения (win-x64)
+        run: dotnet publish src/QuantumBook.App/QuantumBook.App.csproj -c Release -r win-x64 --self-contained -o publish/QuantumBook
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QuantumBook-win-x64
+          path: publish/QuantumBook
+          retention-days: 14

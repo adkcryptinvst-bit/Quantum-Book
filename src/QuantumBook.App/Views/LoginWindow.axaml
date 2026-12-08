@@ -1,0 +1,138 @@
+<!-- Окно входа (макет «1. Вход» и «2. Неверный пароль и пауза»). -->
+<views:QuantumDialogWindow xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QuantumBook.App.ViewModels"
+        xmlns:views="using:QuantumBook.App.Views"
+        x:Class="QuantumBook.App.Views.LoginWindow"
+        x:DataType="vm:LoginViewModel"
+        Title="Quantum Book — вход"
+        Icon="/Assets/quantum-book.ico"
+        Width="440" Height="700" CanResize="False"
+        WindowStartupLocation="CenterScreen"
+        WindowDecorations="BorderOnly">
+  <DockPanel>
+    <!-- Заголовок окна -->
+    <Border DockPanel.Dock="Top" Height="36" Background="Transparent"
+            BorderBrush="{StaticResource QbLineSoft}" BorderThickness="0,0,0,1"
+            PointerPressed="OnTitleBarPressed">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+        <views:QuantumMark Width="16" Height="16" Margin="12,0,8,0" Simple="True" />
+        <TextBlock Grid.Column="1" Classes="muted" Text="Quantum Book" VerticalAlignment="Center" />
+        <Button Grid.Column="2" Classes="caption" Click="OnMinimizeClick" ToolTip.Tip="Свернуть" AutomationProperties.Name="Свернуть">
+          <Path Data="M0,5 L10,5" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+        </Button>
+        <Button Grid.Column="3" Classes="caption close" Click="OnCloseClick" ToolTip.Tip="Закрыть" AutomationProperties.Name="Закрыть">
+          <Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+        </Button>
+      </Grid>
+    </Border>
+
+    <!-- Низ: биржи, данные, версия -->
+    <StackPanel DockPanel.Dock="Bottom" Margin="40,0,40,20" Spacing="8">
+      <Border Height="1" Background="{StaticResource QbLineSoft}" Margin="0,0,0,6" />
+      <Grid ColumnDefinitions="16,64,*">
+        <Ellipse Classes="dot" Classes.ok="{Binding Bybit.IsOk}" Classes.limited="{Binding Bybit.IsLimited}" Classes.failed="{Binding Bybit.IsFailed}" VerticalAlignment="Center" HorizontalAlignment="Left" />
+        <TextBlock Grid.Column="1" Classes="muted" Text="{Binding Bybit.Name}" />
+        <TextBlock Grid.Column="2" FontSize="12" Text="{Binding Bybit.Text}" />
+      </Grid>
+      <Grid ColumnDefinitions="16,64,*">
+        <Ellipse Classes="dot" Classes.ok="{Binding Binance.IsOk}" Classes.limited="{Binding Binance.IsLimited}" Classes.failed="{Binding Binance.IsFailed}" VerticalAlignment="Center" HorizontalAlignment="Left" />
+        <TextBlock Grid.Column="1" Classes="muted" Text="{Binding Binance.Name}" />
+        <TextBlock Grid.Column="2" FontSize="12" Text="{Binding Binance.Text}" />
+      </Grid>
+      <Grid ColumnDefinitions="16,64,*">
+        <Rectangle Width="8" Height="8" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource QbLineStrong}" VerticalAlignment="Center" HorizontalAlignment="Left" />
+        <TextBlock Grid.Column="1" Classes="muted" Text="Данные" />
+        <TextBlock Grid.Column="2" FontSize="12" Text="{Binding DataLine}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding DataLine}" />
+      </Grid>
+      <Grid ColumnDefinitions="*,Auto" Margin="0,4,0,0">
+        <TextBlock Classes="faint" Text="{Binding VersionLine}" />
+        <TextBlock Grid.Column="1" Classes="faint" Text="{Binding AutoLockLine}" />
+      </Grid>
+    </StackPanel>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="40,26,40,16" Spacing="0">
+        <!-- Знак и название -->
+        <StackPanel Spacing="10" HorizontalAlignment="Center">
+          <views:QuantumMark Width="56" Height="56" />
+          <TextBlock Classes="h1" Text="{Binding Title}" HorizontalAlignment="Center" />
+          <TextBlock Classes="muted" FontSize="13" Text="{Binding Subtitle}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
+        </StackPanel>
+
+        <!-- Профиль -->
+        <Border Classes="card" Margin="0,20,0,0">
+          <Grid ColumnDefinitions="Auto,*,Auto">
+            <Border Width="34" Height="34" CornerRadius="17" Background="{StaticResource QbAccentDim}">
+              <TextBlock Text="{Binding ProfileInitial}" Foreground="{StaticResource QbAccent}" FontWeight="SemiBold" FontSize="14"
+                         HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+            <StackPanel Grid.Column="1" Margin="12,0" VerticalAlignment="Center">
+              <TextBlock Text="{Binding ProfileName}" FontSize="14" FontWeight="SemiBold" />
+              <TextBlock Classes="muted" Text="Владелец · профиль на этом компьютере" />
+            </StackPanel>
+            <Path Grid.Column="2" Width="18" Height="18" Stretch="Uniform" VerticalAlignment="Center"
+                  Data="M5,11 L19,11 L19,21 L5,21 Z M8,11 L8,8 A4,4 0 0 1 16,8 L16,11"
+                  Stroke="{StaticResource QbMuted}" StrokeThickness="1.6" StrokeJoin="Round" StrokeLineCap="Round" />
+          </Grid>
+        </Border>
+
+        <!-- Пауза после ошибок -->
+        <Border Classes="warning" Margin="0,16,0,0" IsVisible="{Binding IsPaused}">
+          <Grid ColumnDefinitions="Auto,*">
+            <Path Width="18" Height="18" Stretch="Uniform" VerticalAlignment="Top" Margin="0,1,10,0"
+                  Data="M12,5 A8,8 0 1 1 11.99,5 M12,9 L12,13 L14.5,15 M9,2 L15,2"
+                  Stroke="{StaticResource QbWarn}" StrokeThickness="1.8" StrokeLineCap="Round" StrokeJoin="Round" />
+            <TextBlock Grid.Column="1" FontSize="12" LineHeight="17" TextWrapping="Wrap">
+              <Run Text="{Binding PauseText}" FontWeight="SemiBold" Foreground="{StaticResource QbWarn}" />
+              <Run Text=" Пять неверных паролей подряд. Вход паролем откроется сам, Windows Hello доступен сейчас." />
+            </TextBlock>
+          </Grid>
+        </Border>
+
+        <!-- Пароль -->
+        <TextBlock Classes="label" Text="Пароль" Margin="0,18,0,6" />
+        <TextBox x:Name="PasswordBox"
+                 Classes="qb revealPasswordButton" Classes.invalid="{Binding HasError}"
+                 PasswordChar="●" Text="{Binding Password}"
+                 PlaceholderText="{Binding PasswordWatermark}"
+                 IsEnabled="{Binding !IsPaused}"
+                 AutomationProperties.Name="Пароль" />
+        <Grid ColumnDefinitions="*,Auto" Margin="0,6,0,0">
+          <TextBlock Classes="error" Text="{Binding Error}" IsVisible="{Binding HasError}" />
+          <Border Grid.Column="1" Classes="chip" Margin="8,0,0,0" VerticalAlignment="Top" IsVisible="{Binding CapsLockOn}">
+            <TextBlock Text="Caps Lock включён" FontSize="11" Foreground="{StaticResource QbWarn}" />
+          </Border>
+        </Grid>
+
+        <Button Classes="qb primary" Margin="0,8,0,0" IsDefault="True"
+                Content="{Binding LoginButtonText}" Command="{Binding LoginCommand}" />
+        <Button Classes="qb secondary" Margin="0,10,0,0" Command="{Binding HelloCommand}" IsVisible="{Binding HelloAvailable}">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Path Width="18" Height="18" Stretch="Uniform" VerticalAlignment="Center"
+                  Data="M7,4.5 A9,9 0 0 1 21,12 M3,12 A9,9 0 0 1 4.3,7.4 M8,12 A4,4 0 0 1 16,12 C16,15 15.4,17.5 14.4,19.5 M12,12 C12,15.4 11.1,18.4 9.4,20.6 M4.6,16.5 A12,12 0 0 0 4,12"
+                  Stroke="{StaticResource QbAccent}" StrokeThickness="1.6" StrokeLineCap="Round" />
+            <TextBlock Text="Войти через Windows Hello" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+        <TextBlock Classes="faint" Margin="0,8,0,0" Text="{Binding HelloReason}" IsVisible="{Binding HasHelloReason}"
+                   TextWrapping="Wrap" TextAlignment="Center" />
+        <TextBlock Classes="faint" Margin="0,8,0,0" Text="Enter — войти · Esc — закрыть" HorizontalAlignment="Center" />
+
+        <!-- Забыли пароль -->
+        <Button Classes="link" Margin="0,6,0,0" HorizontalAlignment="Center" Content="Забыли пароль?" Command="{Binding ToggleResetCommand}" />
+        <Border Classes="card" Margin="0,4,0,0" IsVisible="{Binding ResetOpen}">
+          <StackPanel Spacing="8">
+            <TextBlock Classes="muted" TextWrapping="Wrap" LineHeight="17"
+                       Text="Пароль хранится только на этом компьютере, восстановить его нельзя. Если включён Windows Hello, войдите через него и смените пароль в главном окне. Сброс профиля сохранит рыночные данные, раскладки и журналы, а файл профиля станет резервной копией." />
+            <TextBlock Classes="label" Text="Чтобы сбросить профиль, введите слово СБРОС" />
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBox Classes="qb compact" Text="{Binding ResetText}" AutomationProperties.Name="Слово для сброса профиля" />
+              <Button Grid.Column="1" Classes="qb secondary" MinHeight="40" Margin="8,0,0,0" Content="Сбросить" Command="{Binding ResetCommand}" />
+            </Grid>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</views:QuantumDialogWindow>
