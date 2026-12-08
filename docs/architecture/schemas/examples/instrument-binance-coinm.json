@@ -1,0 +1,17 @@
+{
+  "instrumentId": "binance:inverse_perp:BTCUSD_PERP",
+  "specVersion": 1,
+  "validFromUs": 1796169600000000,
+  "market": "inverse_perp",
+  "contractType": "perpetual",
+  "baseAsset": "BTC",
+  "quoteAsset": "USD",
+  "settleAsset": "BTC",
+  "priceDecimals": 1,
+  "tickUnits": 1,
+  "qtyDecimals": 0,
+  "lotUnits": 1,
+  "quantityUnit": "contracts",
+  "contractSize": "100",
+  "status": "trading"
+}

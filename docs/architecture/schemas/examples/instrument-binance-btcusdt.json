@@ -1,0 +1,18 @@
+{
+  "instrumentId": "binance:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "validFromUs": 1796169600000000,
+  "market": "linear_perp",
+  "contractType": "perpetual",
+  "baseAsset": "BTC",
+  "quoteAsset": "USDT",
+  "settleAsset": "USDT",
+  "priceDecimals": 1,
+  "tickUnits": 1,
+  "qtyDecimals": 3,
+  "lotUnits": 1,
+  "minQtyUnits": 1,
+  "quantityUnit": "base",
+  "fundingIntervalHours": 8,
+  "status": "trading"
+}

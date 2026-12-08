@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantum-book.local/schemas/candle.schema.json",
+  "title": "Свеча",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "common.schema.json#/$defs/eventBase"
+    }
+  ],
+  "properties": {
+    "instrumentId": true,
+    "specVersion": true,
+    "eventTimeUs": true,
+    "publishTimeUs": true,
+    "recvTimeUs": true,
+    "recvSeq": true,
+    "source": true,
+    "flags": true,
+    "type": {
+      "const": "candle"
+    },
+    "interval": {
+      "type": "string",
+      "pattern": "^[0-9]+(s|m|h|d|w)$"
+    },
+    "openTimeUs": {
+      "$ref": "common.schema.json#/$defs/timeUs"
+    },
+    "open": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "high": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "low": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "close": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "volume": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "quoteVolume": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "takerBuyVolume": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "tradeCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "isClosed": {
+      "type": "boolean"
+    },
+    "origin": {
+      "enum": [
+        "exchange",
+        "built"
+      ]
+    }
+  },
+  "required": [
+    "interval",
+    "openTimeUs",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "isClosed",
+    "origin"
+  ],
+  "additionalProperties": false
+}

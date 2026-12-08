@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantum-book.local/schemas/quality.schema.json",
+  "title": "Отметка качества потока",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "common.schema.json#/$defs/eventBase"
+    }
+  ],
+  "properties": {
+    "instrumentId": true,
+    "specVersion": true,
+    "eventTimeUs": true,
+    "publishTimeUs": true,
+    "recvTimeUs": true,
+    "recvSeq": true,
+    "source": true,
+    "flags": true,
+    "type": {
+      "const": "quality"
+    },
+    "streamKey": {
+      "type": "string",
+      "pattern": "^[a-z]+:[a-z_]+:[A-Z0-9_\\-]+/[a-z_]+/[a-z0-9_]+$"
+    },
+    "state": {
+      "enum": [
+        "normal",
+        "syncing",
+        "gap",
+        "stale",
+        "disconnected",
+        "unverified"
+      ]
+    },
+    "fromUs": {
+      "$ref": "common.schema.json#/$defs/timeUs"
+    },
+    "toUs": {
+      "$ref": "common.schema.json#/$defs/timeUs"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "recovered": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "streamKey",
+    "state",
+    "fromUs",
+    "reason"
+  ],
+  "additionalProperties": false
+}

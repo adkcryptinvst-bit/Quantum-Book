@@ -1,0 +1,21 @@
+{
+  "type": "trade",
+  "instrumentId": "binance:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169600040000,
+  "publishTimeUs": 1796169600041000,
+  "recvTimeUs": 1796169600063512,
+  "recvSeq": 42,
+  "source": "archive",
+  "flags": [
+    "archive"
+  ],
+  "tradeId": "3561883546",
+  "venueSeq": 3561883546,
+  "price": "59668.0",
+  "qty": "0.127",
+  "aggressor": "sell",
+  "isAggregate": true,
+  "firstTradeId": 8369258128,
+  "lastTradeId": 8369258139
+}

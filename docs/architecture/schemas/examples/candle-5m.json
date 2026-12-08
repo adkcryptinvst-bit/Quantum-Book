@@ -1,0 +1,20 @@
+{
+  "type": "candle",
+  "instrumentId": "binance:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169900000000,
+  "recvTimeUs": 1796169900500000,
+  "recvSeq": 49,
+  "source": "rest",
+  "interval": "5m",
+  "openTimeUs": 1796169600000000,
+  "open": "59668.1",
+  "high": "59720.0",
+  "low": "59601.3",
+  "close": "59650.2",
+  "volume": "812.345",
+  "takerBuyVolume": "401.002",
+  "tradeCount": 21544,
+  "isClosed": true,
+  "origin": "exchange"
+}

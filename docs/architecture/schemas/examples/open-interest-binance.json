@@ -1,0 +1,15 @@
+{
+  "type": "open_interest",
+  "instrumentId": "binance:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169600000000,
+  "recvTimeUs": 1796169600350000,
+  "recvSeq": 46,
+  "source": "archive",
+  "flags": [
+    "archive"
+  ],
+  "openInterest": "102130.405",
+  "openInterestValue": "6094417444.5245",
+  "granularity": "bucket_5m"
+}

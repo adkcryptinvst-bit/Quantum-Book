@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantum-book.local/schemas/common.schema.json",
+  "title": "Общие определения канонической модели Quantum Book",
+  "$defs": {
+    "venue": {
+      "enum": [
+        "bybit",
+        "binance"
+      ]
+    },
+    "market": {
+      "enum": [
+        "spot",
+        "linear_perp",
+        "linear_future",
+        "inverse_perp",
+        "inverse_future"
+      ]
+    },
+    "instrumentId": {
+      "type": "string",
+      "pattern": "^(bybit|binance):(spot|linear_perp|linear_future|inverse_perp|inverse_future):[A-Z0-9_\\-]+$"
+    },
+    "decimalString": {
+      "description": "Точное десятичное число строкой, без экспоненты",
+      "type": "string",
+      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+    },
+    "nonNegativeDecimalString": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+    },
+    "timeUs": {
+      "description": "Микросекунды от 1970-01-01 UTC",
+      "type": "integer",
+      "minimum": 0
+    },
+    "source": {
+      "enum": [
+        "ws",
+        "rest",
+        "archive",
+        "replay",
+        "derived"
+      ]
+    },
+    "flag": {
+      "enum": [
+        "backfill",
+        "archive",
+        "estimated",
+        "incomplete",
+        "late",
+        "rpi",
+        "block",
+        "parse_error",
+        "gap_before"
+      ]
+    },
+    "level": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "$ref": "#/$defs/nonNegativeDecimalString"
+        },
+        {
+          "$ref": "#/$defs/nonNegativeDecimalString"
+        }
+      ],
+      "items": false,
+      "minItems": 2
+    },
+    "eventBase": {
+      "type": "object",
+      "required": [
+        "type",
+        "instrumentId",
+        "specVersion",
+        "eventTimeUs",
+        "recvTimeUs",
+        "recvSeq",
+        "source"
+      ],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "instrumentId": {
+          "$ref": "#/$defs/instrumentId"
+        },
+        "specVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "eventTimeUs": {
+          "$ref": "#/$defs/timeUs"
+        },
+        "publishTimeUs": {
+          "$ref": "#/$defs/timeUs"
+        },
+        "recvTimeUs": {
+          "$ref": "#/$defs/timeUs"
+        },
+        "recvSeq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/flag"
+          },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}

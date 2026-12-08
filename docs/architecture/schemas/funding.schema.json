@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantum-book.local/schemas/funding.schema.json",
+  "title": "Funding и опорные цены",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "common.schema.json#/$defs/eventBase"
+    }
+  ],
+  "properties": {
+    "instrumentId": true,
+    "specVersion": true,
+    "eventTimeUs": true,
+    "publishTimeUs": true,
+    "recvTimeUs": true,
+    "recvSeq": true,
+    "source": true,
+    "flags": true,
+    "type": {
+      "const": "funding"
+    },
+    "rate": {
+      "$ref": "common.schema.json#/$defs/decimalString"
+    },
+    "nextFundingTimeUs": {
+      "$ref": "common.schema.json#/$defs/timeUs"
+    },
+    "intervalHours": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "predicted": {
+      "type": "boolean"
+    },
+    "markPrice": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "indexPrice": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    }
+  },
+  "required": [
+    "rate"
+  ],
+  "additionalProperties": false
+}

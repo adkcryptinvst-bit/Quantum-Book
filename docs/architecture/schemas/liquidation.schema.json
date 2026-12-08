@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantum-book.local/schemas/liquidation.schema.json",
+  "title": "Ликвидация",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "common.schema.json#/$defs/eventBase"
+    }
+  ],
+  "properties": {
+    "instrumentId": true,
+    "specVersion": true,
+    "eventTimeUs": true,
+    "publishTimeUs": true,
+    "recvTimeUs": true,
+    "recvSeq": true,
+    "source": true,
+    "flags": true,
+    "type": {
+      "const": "liquidation"
+    },
+    "liquidatedSide": {
+      "enum": [
+        "long",
+        "short"
+      ]
+    },
+    "price": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "qty": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "priceKind": {
+      "enum": [
+        "bankruptcy",
+        "average",
+        "order"
+      ]
+    },
+    "completeness": {
+      "enum": [
+        "full",
+        "sampled"
+      ]
+    }
+  },
+  "required": [
+    "liquidatedSide",
+    "price",
+    "qty",
+    "priceKind",
+    "completeness"
+  ],
+  "additionalProperties": false
+}

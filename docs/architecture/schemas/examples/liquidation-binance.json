@@ -1,0 +1,17 @@
+{
+  "type": "liquidation",
+  "instrumentId": "binance:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169601000000,
+  "recvTimeUs": 1796169601200000,
+  "recvSeq": 48,
+  "source": "ws",
+  "flags": [
+    "incomplete"
+  ],
+  "liquidatedSide": "long",
+  "price": "59500.0",
+  "qty": "0.120",
+  "priceKind": "average",
+  "completeness": "sampled"
+}
