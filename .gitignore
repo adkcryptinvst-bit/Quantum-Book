@@ -1,0 +1,17 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.idea/
+*.DotSettings.user
+TestResults/
+artifacts/
+# данные и секреты никогда не в Git
+data/
+*.qbt
+*.qbb
+*.qbf
+.env
+*.key
