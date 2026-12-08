@@ -1,0 +1,82 @@
+<!-- Подготовка рабочего места после входа (макет «4. После входа»). -->
+<views:QuantumDialogWindow xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QuantumBook.App.ViewModels"
+        xmlns:views="using:QuantumBook.App.Views"
+        x:Class="QuantumBook.App.Views.StartupWindow"
+        x:DataType="vm:StartupViewModel"
+        Title="Quantum Book — подготовка"
+        Icon="/Assets/quantum-book.ico"
+        Width="440" Height="700" CanResize="False"
+        WindowStartupLocation="CenterScreen"
+        WindowDecorations="BorderOnly"
+        CloseOnEscape="False">
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Height="36" Background="Transparent"
+            BorderBrush="{StaticResource QbLineSoft}" BorderThickness="0,0,0,1"
+            PointerPressed="OnTitleBarPressed">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <views:QuantumMark Width="16" Height="16" Margin="12,0,8,0" Simple="True" />
+        <TextBlock Grid.Column="1" Classes="muted" Text="Quantum Book" VerticalAlignment="Center" />
+        <Button Grid.Column="2" Classes="caption" Click="OnMinimizeClick" ToolTip.Tip="Свернуть" AutomationProperties.Name="Свернуть">
+          <Path Data="M0,5 L10,5" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+        </Button>
+      </Grid>
+    </Border>
+
+    <StackPanel DockPanel.Dock="Bottom" Margin="40,0,40,20" Spacing="10">
+      <Button Classes="qb secondary" Content="Открыть, не дожидаясь" Command="{Binding ContinueCommand}" />
+      <TextBlock Classes="faint" HorizontalAlignment="Center" Text="Незавершённые шаги продолжатся в строке состояния" />
+    </StackPanel>
+
+    <StackPanel Margin="40,24,40,16" Spacing="20">
+      <Grid ColumnDefinitions="Auto,*">
+        <views:QuantumMark Width="40" Height="40" />
+        <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center">
+          <TextBlock Classes="h2" Text="{Binding Greeting}" TextTrimming="CharacterEllipsis" />
+          <TextBlock Classes="muted" Text="Готовим рабочее место" />
+        </StackPanel>
+      </Grid>
+
+      <ItemsControl ItemsSource="{Binding Steps}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Spacing="14" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:StartupStepViewModel">
+            <Grid ColumnDefinitions="20,*">
+              <Panel Width="20" Height="20" VerticalAlignment="Top">
+                <!-- готово -->
+                <Path IsVisible="{Binding IsDone}" Stretch="Uniform" Data="M12,3 A9,9 0 1 1 11.99,3 M8,12.5 L10.7,15.2 L16,9.8"
+                      Stroke="{StaticResource QbOk}" StrokeThickness="2" StrokeLineCap="Round" StrokeJoin="Round" />
+                <!-- выполняется -->
+                <Ellipse IsVisible="{Binding IsRunning}" Stroke="{StaticResource QbAccent}" StrokeThickness="2" StrokeDashArray="3,2" />
+                <!-- предупреждение -->
+                <Path IsVisible="{Binding IsWarning}" Stretch="Uniform" Data="M12,3.5 L21.5,20 L2.5,20 Z M12,10 L12,14.5 M12,17.3 L12,17.5"
+                      Stroke="{StaticResource QbWarn}" StrokeThickness="2" StrokeLineCap="Round" StrokeJoin="Round" />
+                <!-- ошибка -->
+                <Path IsVisible="{Binding IsFailed}" Stretch="Uniform" Data="M12,3 A9,9 0 1 1 11.99,3 M9,9 L15,15 M15,9 L9,15"
+                      Stroke="{StaticResource QbBad}" StrokeThickness="2" StrokeLineCap="Round" />
+                <!-- ждёт -->
+                <Ellipse IsVisible="{Binding IsPending}" Stroke="{StaticResource QbLineStrong}" StrokeThickness="2" />
+              </Panel>
+              <StackPanel Grid.Column="1" Margin="12,0,0,0">
+                <TextBlock FontSize="13" FontWeight="Medium" Text="{Binding Title}" />
+                <TextBlock Classes="muted" Text="{Binding Detail}" TextWrapping="Wrap" />
+              </StackPanel>
+            </Grid>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+
+      <StackPanel Spacing="8">
+        <ProgressBar Value="{Binding Progress}" Maximum="100" Height="4" MinHeight="4" CornerRadius="2"
+                     Foreground="{StaticResource QbAccent}" Background="{StaticResource QbLineSoft}"
+                     AutomationProperties.Name="Подготовка рабочего места" />
+        <TextBlock Classes="faint" Text="{Binding ProgressText}" />
+      </StackPanel>
+    </StackPanel>
+  </DockPanel>
+</views:QuantumDialogWindow>

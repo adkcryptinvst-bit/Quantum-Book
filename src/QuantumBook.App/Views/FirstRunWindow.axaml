@@ -1,0 +1,152 @@
+<!-- Первый запуск: создание профиля владельца (макет «3. Первый запуск»). -->
+<views:QuantumDialogWindow xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QuantumBook.App.ViewModels"
+        xmlns:views="using:QuantumBook.App.Views"
+        x:Class="QuantumBook.App.Views.FirstRunWindow"
+        x:DataType="vm:FirstRunViewModel"
+        Title="Quantum Book — первый запуск"
+        Icon="/Assets/quantum-book.ico"
+        Width="520" Height="860" CanResize="False"
+        WindowStartupLocation="CenterScreen"
+        WindowDecorations="BorderOnly">
+  <Window.Styles>
+    <Style Selector="Border.seg">
+      <Setter Property="Height" Value="4" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="Background" Value="{StaticResource QbLine}" />
+    </Style>
+    <Style Selector="Border.seg.on">
+      <Setter Property="Background" Value="{StaticResource QbOk}" />
+    </Style>
+    <Style Selector="TextBlock.strength">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{StaticResource QbWarn}" />
+    </Style>
+    <Style Selector="TextBlock.strength.ok">
+      <Setter Property="Foreground" Value="{StaticResource QbOk}" />
+    </Style>
+    <Style Selector="Border.market">
+      <Setter Property="Height" Value="36" />
+      <Setter Property="Padding" Value="12,0" />
+      <Setter Property="CornerRadius" Value="18" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="BorderBrush" Value="{StaticResource QbAccent}" />
+      <Setter Property="Background" Value="{StaticResource QbAccentDim}" />
+    </Style>
+  </Window.Styles>
+
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Height="36" Background="Transparent"
+            BorderBrush="{StaticResource QbLineSoft}" BorderThickness="0,0,0,1"
+            PointerPressed="OnTitleBarPressed">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+        <views:QuantumMark Width="16" Height="16" Margin="12,0,8,0" Simple="True" />
+        <TextBlock Grid.Column="1" Classes="muted" Text="Quantum Book · первый запуск" VerticalAlignment="Center" />
+        <Button Grid.Column="2" Classes="caption" Click="OnMinimizeClick" ToolTip.Tip="Свернуть" AutomationProperties.Name="Свернуть">
+          <Path Data="M0,5 L10,5" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+        </Button>
+        <Button Grid.Column="3" Classes="caption close" Click="OnCloseClick" ToolTip.Tip="Закрыть" AutomationProperties.Name="Закрыть">
+          <Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" />
+        </Button>
+      </Grid>
+    </Border>
+
+    <StackPanel DockPanel.Dock="Bottom" Margin="40,0,40,24" Spacing="10">
+      <TextBlock Classes="error" Text="{Binding Error}" IsVisible="{Binding HasError}" TextAlignment="Center" />
+      <Button Classes="qb primary" IsDefault="True" Content="{Binding CreateButtonText}" Command="{Binding CreateCommand}" />
+      <TextBlock Classes="faint" HorizontalAlignment="Center" Text="Пароль нельзя восстановить: запишите его в надёжном месте" />
+    </StackPanel>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="40,24,40,16" Spacing="20">
+        <Grid ColumnDefinitions="Auto,*">
+          <views:QuantumMark Width="44" Height="44" VerticalAlignment="Top" />
+          <StackPanel Grid.Column="1" Margin="14,0,0,0">
+            <TextBlock FontSize="20" LineHeight="26" FontWeight="SemiBold" Text="Добро пожаловать в Quantum Book" TextWrapping="Wrap" />
+            <TextBlock Classes="muted" FontSize="13" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
+                       Text="Создайте профиль владельца. Профиль, пароль и данные хранятся только на этом компьютере." />
+          </StackPanel>
+        </Grid>
+
+        <!-- Профиль -->
+        <StackPanel Spacing="12">
+          <TextBlock Classes="section" Text="ПРОФИЛЬ" />
+          <StackPanel Spacing="6">
+            <TextBlock Classes="label" Text="Имя профиля" />
+            <TextBox Classes="qb compact" Text="{Binding Name}" MaxLength="40" AutomationProperties.Name="Имя профиля" />
+          </StackPanel>
+          <Grid ColumnDefinitions="*,12,*">
+            <StackPanel Spacing="6">
+              <TextBlock Classes="label" Text="Пароль" />
+              <TextBox x:Name="PasswordBox" Classes="qb compact revealPasswordButton" PasswordChar="●" Text="{Binding Password}" AutomationProperties.Name="Пароль" />
+            </StackPanel>
+            <StackPanel Grid.Column="2" Spacing="6">
+              <TextBlock Classes="label" Text="Повторите пароль" />
+              <TextBox Classes="qb compact revealPasswordButton" PasswordChar="●" Text="{Binding Repeat}" AutomationProperties.Name="Повтор пароля" />
+            </StackPanel>
+          </Grid>
+          <Grid ColumnDefinitions="120,Auto,*">
+            <Grid ColumnDefinitions="*,3,*,3,*,3,*" VerticalAlignment="Center">
+              <Border Grid.Column="0" Classes="seg" Classes.on="{Binding Segment1}" />
+              <Border Grid.Column="2" Classes="seg" Classes.on="{Binding Segment2}" />
+              <Border Grid.Column="4" Classes="seg" Classes.on="{Binding Segment3}" />
+              <Border Grid.Column="6" Classes="seg" Classes.on="{Binding Segment4}" />
+            </Grid>
+            <TextBlock Grid.Column="1" Margin="10,0,6,0" Classes="strength" Classes.ok="{Binding StrengthOk}" Text="{Binding StrengthLabel}" />
+            <TextBlock Grid.Column="2" Classes="muted" Text="{Binding Details}" TextTrimming="CharacterEllipsis" />
+          </Grid>
+          <Grid ColumnDefinitions="*,12,*">
+            <StackPanel Spacing="6">
+              <TextBlock Classes="label" Text="Автоблокировка" />
+              <ComboBox Classes="qb" ItemsSource="{Binding AutoLockOptions}" SelectedItem="{Binding AutoLock}" AutomationProperties.Name="Автоблокировка" />
+            </StackPanel>
+            <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Bottom">
+              <CheckBox IsChecked="{Binding UseHello}" IsEnabled="{Binding HelloAvailable}" Content="Вход через Windows Hello" />
+              <CheckBox IsChecked="{Binding LockWithWindows}" Content="Блокировать с Windows" />
+            </StackPanel>
+          </Grid>
+          <TextBlock Classes="faint" Text="{Binding HelloReason}" IsVisible="{Binding HasHelloReason}" TextWrapping="Wrap" />
+        </StackPanel>
+
+        <!-- Данные -->
+        <StackPanel Spacing="12">
+          <TextBlock Classes="section" Text="ДАННЫЕ" />
+          <StackPanel Spacing="6">
+            <TextBlock Classes="label" Text="Папка рыночных данных" />
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBox Classes="qb compact" Text="{Binding DataPath}" AutomationProperties.Name="Папка рыночных данных" />
+              <Button Grid.Column="1" Classes="qb secondary" MinHeight="40" Margin="8,0,0,0" Content="Обзор…" Command="{Binding BrowseCommand}" />
+            </Grid>
+          </StackPanel>
+          <Grid ColumnDefinitions="96,72,Auto,*">
+            <TextBlock Classes="label" Text="Бюджет диска" VerticalAlignment="Center" />
+            <TextBox Grid.Column="1" Classes="qb compact" Text="{Binding BudgetText}" TextAlignment="Right" MaxLength="5" AutomationProperties.Name="Бюджет диска в гигабайтах" />
+            <TextBlock Grid.Column="2" Margin="8,0,0,0" Text="ГБ" VerticalAlignment="Center" />
+            <TextBlock Grid.Column="3" Classes="muted" Text="{Binding FreeSpace}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+          </Grid>
+        </StackPanel>
+
+        <!-- Рынки -->
+        <StackPanel Spacing="10">
+          <TextBlock Classes="section" Text="РЫНКИ" />
+          <WrapPanel ItemSpacing="8" LineSpacing="8">
+            <Border Classes="market">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Path Width="14" Height="14" Stretch="Uniform" Data="M5,12 L10,17 L20,7" Stroke="{StaticResource QbAccent}" StrokeThickness="2.4" StrokeLineCap="Round" StrokeJoin="Round" />
+                <TextBlock Text="Bybit · BTCUSDT perp" VerticalAlignment="Center" />
+              </StackPanel>
+            </Border>
+            <Border Classes="market">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Path Width="14" Height="14" Stretch="Uniform" Data="M5,12 L10,17 L20,7" Stroke="{StaticResource QbAccent}" StrokeThickness="2.4" StrokeLineCap="Round" StrokeJoin="Round" />
+                <TextBlock Text="Binance · BTCUSDT perp" VerticalAlignment="Center" />
+              </StackPanel>
+            </Border>
+          </WrapPanel>
+          <TextBlock Classes="muted" TextWrapping="Wrap" Text="Только публичные данные бирж. Ключи API и вход на биржу не нужны." />
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</views:QuantumDialogWindow>

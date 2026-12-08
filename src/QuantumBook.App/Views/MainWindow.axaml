@@ -1,0 +1,36 @@
+<!-- Главное окно-заготовка этапа 1А. Каркас с графиком — этап 1Б. -->
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QuantumBook.App.ViewModels"
+        xmlns:views="using:QuantumBook.App.Views"
+        x:Class="QuantumBook.App.Views.MainWindow"
+        x:DataType="vm:MainViewModel"
+        Title="Quantum Book"
+        Icon="/Assets/quantum-book.ico"
+        Width="1280" Height="800" MinWidth="800" MinHeight="500"
+        WindowStartupLocation="CenterScreen">
+  <Window.KeyBindings>
+    <KeyBinding Gesture="Ctrl+Shift+L" Command="{Binding LockCommand}" />
+  </Window.KeyBindings>
+  <DockPanel>
+    <Border DockPanel.Dock="Bottom" Height="30" Background="{StaticResource QbSurface}"
+            BorderBrush="{StaticResource QbLine}" BorderThickness="0,1,0,0" Padding="12,0">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto">
+        <TextBlock Classes="muted" VerticalAlignment="Center" Text="{Binding VersionText}" />
+        <TextBlock Grid.Column="1" Classes="muted" Margin="16,0" VerticalAlignment="Center" Text="{Binding DataPath}" TextTrimming="CharacterEllipsis" />
+        <TextBlock Grid.Column="2" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding DiskText}" />
+        <TextBlock Grid.Column="3" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding MemoryText}" />
+        <TextBlock Grid.Column="4" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding AutoLockText}" />
+        <Button Grid.Column="5" Classes="link" Margin="0,0,16,0" Content="Сменить пароль…" Command="{Binding ChangePasswordCommand}" />
+        <Button Grid.Column="6" Classes="link" Content="Заблокировать · Ctrl+Shift+L" Command="{Binding LockCommand}" />
+      </Grid>
+    </Border>
+
+    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12" MaxWidth="520">
+      <views:QuantumMark Width="64" Height="64" HorizontalAlignment="Center" />
+      <TextBlock Classes="h2" HorizontalAlignment="Center" Text="Рабочее место Quantum Book" />
+      <TextBlock Classes="muted" FontSize="13" TextAlignment="Center" TextWrapping="Wrap"
+                 Text="Этап 1А: вход готов. Главное окно с графиком, осями и сохранением раскладки появится в этапе 1Б." />
+    </StackPanel>
+  </DockPanel>
+</Window>

@@ -1,0 +1,19 @@
+<!-- Знак Quantum Book: «Q» из кольца с хвостом и три полосы стакана. Simple=True — без полос, для 16 px. -->
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="QuantumBook.App.Views.QuantumMark"
+             x:Name="Root">
+  <Viewbox Stretch="Uniform">
+    <Canvas Width="64" Height="64">
+      <Rectangle Canvas.Left="0" Canvas.Top="0" Width="64" Height="64" RadiusX="15" RadiusY="15"
+                 Fill="#0D1B30" Stroke="#2C4A74" StrokeThickness="3" />
+      <Ellipse Canvas.Left="12.25" Canvas.Top="11.25" Width="37.5" Height="37.5" Stroke="#3FB8FF" StrokeThickness="3.5" />
+      <Line StartPoint="37.5,36.5" EndPoint="50,49" Stroke="#3FB8FF" StrokeThickness="3.5" StrokeLineCap="Round" />
+      <Canvas IsVisible="{Binding !#Root.Simple}">
+        <Rectangle Canvas.Left="22" Canvas.Top="22" Width="11" Height="3.5" RadiusX="1.75" RadiusY="1.75" Fill="#FF9A3C" />
+        <Rectangle Canvas.Left="22" Canvas.Top="28.25" Width="18" Height="3.5" RadiusX="1.75" RadiusY="1.75" Fill="#3FB8FF" />
+        <Rectangle Canvas.Left="22" Canvas.Top="34.5" Width="8" Height="3.5" RadiusX="1.75" RadiusY="1.75" Fill="#8FD3FF" />
+      </Canvas>
+    </Canvas>
+  </Viewbox>
+</UserControl>

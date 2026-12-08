@@ -1,0 +1,31 @@
+<!-- Дизайн-система Quantum: docs/design/QUANTUM_DESIGN.md -->
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <SolidColorBrush x:Key="QbBg">#08111F</SolidColorBrush>
+  <SolidColorBrush x:Key="QbBackdrop">#050B15</SolidColorBrush>
+  <SolidColorBrush x:Key="QbSurface">#0D1B30</SolidColorBrush>
+  <SolidColorBrush x:Key="QbSurfaceInput">#0B1729</SolidColorBrush>
+  <SolidColorBrush x:Key="QbSurface2">#12243D</SolidColorBrush>
+  <SolidColorBrush x:Key="QbLineSoft">#13233D</SolidColorBrush>
+  <SolidColorBrush x:Key="QbLine">#1C3354</SolidColorBrush>
+  <SolidColorBrush x:Key="QbLineStrong">#2C4A74</SolidColorBrush>
+  <SolidColorBrush x:Key="QbText">#E8F1FF</SolidColorBrush>
+  <SolidColorBrush x:Key="QbTextSoft">#B5C6DC</SolidColorBrush>
+  <SolidColorBrush x:Key="QbMuted">#8FA8C8</SolidColorBrush>
+  <SolidColorBrush x:Key="QbFaint">#7F97B8</SolidColorBrush>
+  <SolidColorBrush x:Key="QbAccent">#3FB8FF</SolidColorBrush>
+  <SolidColorBrush x:Key="QbAccentHover">#66C6FF</SolidColorBrush>
+  <SolidColorBrush x:Key="QbAccentPressed">#2A9BE0</SolidColorBrush>
+  <SolidColorBrush x:Key="QbAccentDim">#11324F</SolidColorBrush>
+  <SolidColorBrush x:Key="QbAccentLight">#8FD3FF</SolidColorBrush>
+  <SolidColorBrush x:Key="QbOnAccent">#06101D</SolidColorBrush>
+  <SolidColorBrush x:Key="QbBuy">#3FB8FF</SolidColorBrush>
+  <SolidColorBrush x:Key="QbSell">#FF9A3C</SolidColorBrush>
+  <SolidColorBrush x:Key="QbWarn">#FFD45E</SolidColorBrush>
+  <SolidColorBrush x:Key="QbWarnBorder">#6B5A22</SolidColorBrush>
+  <SolidColorBrush x:Key="QbWarnBg">#1A1B1C</SolidColorBrush>
+  <SolidColorBrush x:Key="QbTwap">#B48CFF</SolidColorBrush>
+  <SolidColorBrush x:Key="QbOk">#3FD6A0</SolidColorBrush>
+  <SolidColorBrush x:Key="QbBad">#FF6B6B</SolidColorBrush>
+  <SolidColorBrush x:Key="QbBadText">#FF8F8F</SolidColorBrush>
+</ResourceDictionary>

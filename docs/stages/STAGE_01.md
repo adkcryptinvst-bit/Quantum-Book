@@ -14,7 +14,7 @@ Directory.Packages.props       централизованные версии: Av
 src/QuantumBook.Core/          доменные типы и чистая логика без UI (профиль, политика попыток, часы)
 src/QuantumBook.App/           Avalonia-приложение, net10.0-windows10.0.22000.0 (нужно для Windows Hello)
 tests/QuantumBook.Core.Tests/  xUnit
-.github/workflows/ci.yml       windows-latest: restore, build, test
+.github/workflows/ci.yml       windows-latest: restore, build, test, publish win-x64 (архив сборки)
 ```
 `src/QuantumBook.Chart/` появляется в 1Б.
 
@@ -68,7 +68,8 @@ tests/QuantumBook.Core.Tests/  xUnit
 - Повреждённый `owner.json` не перезаписывается молча: показывается понятное сообщение и путь к файлу.
 
 ### Сборка
-`dotnet publish -c Release -r win-x64 --self-contained` в `C:\Quantum Book\app\` и ярлык на рабочем столе.
+`dotnet publish -c Release -r win-x64 --self-contained` в `C:\Quantum Book\app\` и ярлык на рабочем столе:
+`scripts/publish.ps1` (нужен .NET 10 SDK). Без SDK: архив `QuantumBook-win-x64` из запуска CI на GitHub.
 
 ### Эталонные тесты (xUnit)
 - PBKDF2-HMAC-SHA256 на опубликованном тестовом векторе; проверка верного и неверного пароля.
