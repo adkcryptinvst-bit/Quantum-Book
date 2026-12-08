@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantum-book.local/schemas/instrument.schema.json",
+  "title": "Спецификация инструмента (версионируется)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "specVersion",
+    "validFromUs",
+    "market",
+    "baseAsset",
+    "quoteAsset",
+    "priceDecimals",
+    "tickUnits",
+    "qtyDecimals",
+    "lotUnits",
+    "quantityUnit",
+    "status"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "common.schema.json#/$defs/instrumentId"
+    },
+    "specVersion": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "validFromUs": {
+      "$ref": "common.schema.json#/$defs/timeUs"
+    },
+    "market": {
+      "$ref": "common.schema.json#/$defs/market"
+    },
+    "contractType": {
+      "enum": [
+        "spot",
+        "perpetual",
+        "dated"
+      ]
+    },
+    "baseAsset": {
+      "type": "string"
+    },
+    "quoteAsset": {
+      "type": "string"
+    },
+    "settleAsset": {
+      "type": "string"
+    },
+    "priceDecimals": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18
+    },
+    "tickUnits": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "qtyDecimals": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18
+    },
+    "lotUnits": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "minQtyUnits": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "quantityUnit": {
+      "enum": [
+        "base",
+        "contracts",
+        "quote"
+      ]
+    },
+    "contractSize": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "deliveryTimeUs": {
+      "$ref": "common.schema.json#/$defs/timeUs"
+    },
+    "fundingIntervalHours": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "status": {
+      "enum": [
+        "trading",
+        "halted",
+        "delisted"
+      ]
+    },
+    "sourceRawSha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

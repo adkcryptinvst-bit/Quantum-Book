@@ -1,0 +1,15 @@
+{
+  "type": "quality",
+  "instrumentId": "bybit:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169605000000,
+  "recvTimeUs": 1796169605000000,
+  "recvSeq": 50,
+  "source": "derived",
+  "streamKey": "bybit:linear_perp:BTCUSDT/book/full",
+  "state": "gap",
+  "fromUs": 1796169603100000,
+  "toUs": 1796169604900000,
+  "reason": "u jump 177400200 -> 177400205",
+  "recovered": true
+}

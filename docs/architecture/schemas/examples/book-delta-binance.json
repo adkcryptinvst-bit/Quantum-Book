@@ -1,0 +1,30 @@
+{
+  "type": "book_delta",
+  "instrumentId": "binance:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169600100000,
+  "publishTimeUs": 1796169600102000,
+  "recvTimeUs": 1796169600118000,
+  "recvSeq": 44,
+  "source": "ws",
+  "bookKind": "diff",
+  "firstUpdateId": 9000000101,
+  "lastUpdateId": 9000000140,
+  "prevUpdateId": 9000000100,
+  "bids": [
+    [
+      "59667.9",
+      "1.204"
+    ],
+    [
+      "59660.0",
+      "0"
+    ]
+  ],
+  "asks": [
+    [
+      "59668.0",
+      "0.533"
+    ]
+  ]
+}

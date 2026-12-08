@@ -1,0 +1,17 @@
+{
+  "type": "trade",
+  "instrumentId": "bybit:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169600123000,
+  "publishTimeUs": 1796169600125000,
+  "recvTimeUs": 1796169600171204,
+  "recvSeq": 43,
+  "source": "ws",
+  "tradeId": "0f2c7d0e-5e1a-5b8e-9a44-3f0d4c2b1a77",
+  "venueSeq": 412345678901,
+  "price": "59670.1",
+  "qty": "0.004",
+  "aggressor": "buy",
+  "isAggregate": false,
+  "flags": []
+}

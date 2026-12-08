@@ -1,0 +1,15 @@
+{
+  "type": "funding",
+  "instrumentId": "bybit:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169600200000,
+  "recvTimeUs": 1796169600230000,
+  "recvSeq": 45,
+  "source": "ws",
+  "rate": "0.0001",
+  "nextFundingTimeUs": 1796198400000000,
+  "intervalHours": 8,
+  "predicted": true,
+  "markPrice": "59669.95",
+  "indexPrice": "59655.12"
+}

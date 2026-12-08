@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantum-book.local/schemas/trade.schema.json",
+  "title": "Сделка",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "common.schema.json#/$defs/eventBase"
+    }
+  ],
+  "properties": {
+    "instrumentId": true,
+    "specVersion": true,
+    "eventTimeUs": true,
+    "publishTimeUs": true,
+    "recvTimeUs": true,
+    "recvSeq": true,
+    "source": true,
+    "flags": true,
+    "type": {
+      "const": "trade"
+    },
+    "tradeId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "venueSeq": {
+      "type": "integer"
+    },
+    "price": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "qty": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    },
+    "aggressor": {
+      "enum": [
+        "buy",
+        "sell",
+        "unknown"
+      ]
+    },
+    "isAggregate": {
+      "type": "boolean"
+    },
+    "firstTradeId": {
+      "type": "integer"
+    },
+    "lastTradeId": {
+      "type": "integer"
+    },
+    "normalQty": {
+      "$ref": "common.schema.json#/$defs/nonNegativeDecimalString"
+    }
+  },
+  "required": [
+    "tradeId",
+    "price",
+    "qty",
+    "aggressor",
+    "isAggregate"
+  ],
+  "additionalProperties": false
+}

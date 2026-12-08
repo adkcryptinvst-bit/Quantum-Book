@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantum-book.local/schemas/book.schema.json",
+  "title": "Изменение или снимок стакана L2 (количество абсолютное, 0 — удалить уровень)",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "common.schema.json#/$defs/eventBase"
+    }
+  ],
+  "properties": {
+    "instrumentId": true,
+    "specVersion": true,
+    "eventTimeUs": true,
+    "publishTimeUs": true,
+    "recvTimeUs": true,
+    "recvSeq": true,
+    "source": true,
+    "flags": true,
+    "type": {
+      "enum": [
+        "book_delta",
+        "book_snapshot"
+      ]
+    },
+    "bookKind": {
+      "type": "string",
+      "pattern": "^(depth_[0-9]+|full|rpi|diff)$"
+    },
+    "firstUpdateId": {
+      "type": "integer"
+    },
+    "lastUpdateId": {
+      "type": "integer"
+    },
+    "prevUpdateId": {
+      "type": "integer"
+    },
+    "crossSeq": {
+      "type": "integer"
+    },
+    "isReset": {
+      "type": "boolean"
+    },
+    "depthLimit": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "bids": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/level"
+      }
+    },
+    "asks": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/level"
+      }
+    }
+  },
+  "required": [
+    "bookKind",
+    "lastUpdateId",
+    "bids",
+    "asks"
+  ],
+  "additionalProperties": false
+}

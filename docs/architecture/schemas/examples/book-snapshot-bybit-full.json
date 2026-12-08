@@ -1,0 +1,31 @@
+{
+  "type": "book_snapshot",
+  "instrumentId": "bybit:linear_perp:BTCUSDT",
+  "specVersion": 1,
+  "eventTimeUs": 1796169600000000,
+  "recvTimeUs": 1796169600090000,
+  "recvSeq": 1,
+  "source": "rest",
+  "bookKind": "full",
+  "lastUpdateId": 177400123,
+  "firstUpdateId": 177400123,
+  "crossSeq": 412345670000,
+  "depthLimit": 10000,
+  "isReset": false,
+  "bids": [
+    [
+      "59669.9",
+      "2.511"
+    ],
+    [
+      "59669.8",
+      "0.310"
+    ]
+  ],
+  "asks": [
+    [
+      "59670.0",
+      "1.002"
+    ]
+  ]
+}
