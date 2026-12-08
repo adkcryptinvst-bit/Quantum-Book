@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Замер ядра данных (PERFORMANCE_TARGETS.md §2, строка «Декодирование + применение»).
+       Запуск из корня: dotnet run -c Release (проект tools/QuantumBook.Bench), аргумент — папка отчёта -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\QuantumBook.MarketData\QuantumBook.MarketData.csproj" />
+    <ProjectReference Include="..\..\src\QuantumBook.Exchanges\QuantumBook.Exchanges.csproj" />
+  </ItemGroup>
+</Project>

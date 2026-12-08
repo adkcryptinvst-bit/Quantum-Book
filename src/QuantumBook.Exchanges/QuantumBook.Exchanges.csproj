@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Адаптеры бирж. В этапе 2А — только чистые части: декодеры (байты → канонические события) и правила
+       синхронизации стакана. Транспорт (WebSocket, REST, лимиты) — этап 2Б. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>QuantumBook.Exchanges</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\QuantumBook.MarketData\QuantumBook.MarketData.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="QuantumBook.MarketData.Tests" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,1 @@
+{"recvTimeUs":1796169601420000,"recvSeq":47,"source":"ws","frame":{"topic":"allLiquidation.BTCUSDT","type":"snapshot","ts":1796169601400,"data":[{"T":1796169601000,"s":"BTCUSDT","S":"Buy","v":"0.500","p":"59512.30"}]}}

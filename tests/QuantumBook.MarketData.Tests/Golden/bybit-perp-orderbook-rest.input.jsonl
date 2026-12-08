@@ -1,0 +1,2 @@
+{"recvTimeUs":1796169600090000,"recvSeq":1,"source":"rest","frame":{"retCode":0,"retMsg":"OK","result":{"s":"BTCUSDT","b":[["59669.9","2.511"],["59669.8","0.310"]],"a":[["59670.0","1.002"]],"ts":1796169600002,"u":177400123,"seq":412345670000,"cts":1796169600000},"retExtInfo":{},"time":1796169600080}}
+{"recvTimeUs":1796169600190000,"recvSeq":2,"source":"rest","frame":{"retCode":10001,"retMsg":"params error","result":{},"retExtInfo":{},"time":1796169600180}}

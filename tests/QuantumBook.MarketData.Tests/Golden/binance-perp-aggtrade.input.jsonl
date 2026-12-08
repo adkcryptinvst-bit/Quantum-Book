@@ -1,0 +1,4 @@
+{"recvTimeUs":1796169600063512,"recvSeq":1,"source":"ws","frame":{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1796169600041,"a":3561883546,"s":"BTCUSDT","p":"59668.00","q":"0.127","nq":"0.127","f":8369258128,"l":8369258139,"T":1796169600040,"m":true}}}
+{"recvTimeUs":1796169600120000,"recvSeq":2,"source":"ws","frame":{"e":"aggTrade","E":1796169600105,"a":3561883547,"s":"BTCUSDT","p":"59668.10","q":"1.500","f":8369258140,"l":8369258140,"T":1796169600104,"m":false}}
+{"recvTimeUs":1796169600210000,"recvSeq":3,"source":"ws","frame":{"e":"aggTrade","E":1796169600200,"a":3561883548,"s":"BTCUSDT","p":"59668e0","q":"0.001","f":1,"l":1,"T":1796169600199,"m":false}}
+{"recvTimeUs":1796169600220000,"recvSeq":4,"source":"ws","frame":{"e":"aggTrade","E":1796169600201,"a":3561883549,"s":"ETHUSDT","p":"3000.00","q":"0.001","f":2,"l":2,"T":1796169600200,"m":false}}

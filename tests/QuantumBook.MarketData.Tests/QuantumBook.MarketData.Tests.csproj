@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <!-- Имена тестов на русском: подчёркивания в именах методов допустимы -->
+    <NoWarn>$(NoWarn);CA1707</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+    <Using Include="Xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\QuantumBook.MarketData\QuantumBook.MarketData.csproj" />
+    <ProjectReference Include="..\..\src\QuantumBook.Exchanges\QuantumBook.Exchanges.csproj" />
+    <ProjectReference Include="..\..\src\QuantumBook.Core\QuantumBook.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Синтетические эталоны декодеров (сырые кадры по форматам из документации бирж) и примеры JSON Schema -->
+    <None Include="Golden\**\*.jsonl;Golden\hashes.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\docs\architecture\schemas\examples\*.json" LinkBase="SchemaExamples" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
