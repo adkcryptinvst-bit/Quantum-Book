@@ -10,17 +10,23 @@ using QuantumBook.MarketData.Pipeline;
 using QuantumBook.MarketData.Serialization;
 using QuantumBook.Storage.Fixtures;
 using QuantumBook.Storage.RawJournal;
+using QuantumBook.Storage.Segments;
 
 namespace QuantumBook.Recorder;
 
-/// <summary>Один инструмент вживую: журнал пишется сразу, сессия появляется, когда загружена спецификация.</summary>
-public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal)
+/// <summary>
+/// Один инструмент вживую: сырой журнал и хранилище пишутся сразу, сессия появляется, когда загружена спецификация.
+/// </summary>
+public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, MarketStore store)
 {
     private VenueSession? _session;
     private string? _startup = "загрузка спецификации инструмента…";
 
     public InstrumentId Id { get; } = id;
     public RawJournalWriter Journal { get; } = journal;
+
+    /// <summary>Хранилище дней: сделки, стакан с контрольными снимками, крипто-события (этап 4А).</summary>
+    public MarketStore Store { get; } = store;
 
     public VenueSession? Session
     {
@@ -46,7 +52,7 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal)
 /// <summary>
 /// Живой сбор: Binance и Bybit BTCUSDT perpetual. Живёт в процессе записи (ADR-0014) с его запуска до остановки;
 /// окно, блокировка экрана и вход на сбор не влияют. Пишет сырой журнал и журнал качества; окну отдаёт только
-/// снимок состояния (<see cref="SnapshotBuilder"/>).
+/// снимок состояния (<see cref="SnapshotBuilder"/>). Хранилище (сделки, стакан, события по дням) — с этапа 4А.
 /// </summary>
 public sealed class MarketHost : IAsyncDisposable
 {
@@ -74,7 +80,7 @@ public sealed class MarketHost : IAsyncDisposable
         _userAgent = "QuantumBook/" + version;
         _rest = new HttpRestTransport(_clock, _userAgent);
         _quality = new QualityLog(logsDirectory, dataRoot);
-        Venues = [.. Instruments.Select(id => new MarketVenue(id, new RawJournalWriter(dataRoot, id)))];
+        Venues = [.. Instruments.Select(id => new MarketVenue(id, new RawJournalWriter(dataRoot, id), new MarketStore(dataRoot, id)))];
     }
 
     public IReadOnlyList<MarketVenue> Venues { get; }
@@ -110,8 +116,8 @@ public sealed class MarketHost : IAsyncDisposable
             var session = await VenueSession.StartAsync(
                 venue.Id,
                 context,
-                new MarketSessionOptions { DataRoot = _dataRoot },
-                _quality,
+                new MarketSessionOptions { DataRoot = _dataRoot, Actor = new InstrumentActorOptions { BookListeners = venue.Store } },
+                new FanOutSink(_quality, venue.Store),
                 message => venue.Startup = message,
                 _stop.Token).ConfigureAwait(false);
             venue.Startup = $"спецификация: {session.SpecSource}";
@@ -199,6 +205,7 @@ public sealed class MarketHost : IAsyncDisposable
         {
             if (venue.Session is { } session) await session.DisposeAsync().ConfigureAwait(false);
             await venue.Journal.DisposeAsync().ConfigureAwait(false);
+            await venue.Store.DisposeAsync().ConfigureAwait(false);
         }
 
         await _quality.DisposeAsync().ConfigureAwait(false);

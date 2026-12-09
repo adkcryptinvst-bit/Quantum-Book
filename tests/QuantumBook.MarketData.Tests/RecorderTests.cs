@@ -4,6 +4,7 @@ using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Pipeline;
 using QuantumBook.Recorder;
 using QuantumBook.Storage.RawJournal;
+using QuantumBook.Storage.Segments;
 
 namespace QuantumBook.MarketData.Tests;
 
@@ -54,7 +55,8 @@ public sealed class RecorderTests
                         0,
                         null,
                         [new StreamSnapshot("trade", "agg", StreamRole.Trades, StreamState.Normal, true, "synced", 100, 120, 9.5, 12.0, 80.0, 0, 0, 0, 1, 0, 0, 3, 1_796_830_099_000_000)],
-                        [new TapeTrade(1_796_830_099_000_000, 934_215, 1_250, Aggressor.Sell, false)]))),
+                        [new TapeTrade(1_796_830_099_000_000, 934_215, 1_250, Aggressor.Sell, false)])),
+                new MarketStoreStatus(1_200, 3, 45_000, 0, 0, 3, null, "trade-agg.qbt: отрезан хвост 7 байт")),
             new VenueSnapshot("Bybit", "bybit:linear_perp:BTCUSDT", "BTCUSDT", "загрузка спецификации инструмента…", new RawJournalStatus(null, 0, 0, 0, 0, 0, null, null, 0), null),
         ],
     };

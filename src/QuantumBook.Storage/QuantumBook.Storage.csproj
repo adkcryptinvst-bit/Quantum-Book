@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Хранилище на диске ПК (DATABASE_DESIGN.md). В этапе 2Б — сырой журнал кадров бирж (*.qraw: zstd-блоки с CRC,
-       7 дней) и выгрузка эталонов тестов. Знает только ядро данных; ни бирж, ни интерфейса. -->
+  <!-- Хранилище на диске ПК (DATABASE_DESIGN.md): сырой журнал кадров бирж (*.qraw: zstd-блоки с CRC,
+       30 дней), сегменты дней (сделки, стакан, события; этап 4А) и выгрузка эталонов тестов. Знает только ядро данных;
+       ни бирж, ни интерфейса. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>QuantumBook.Storage</RootNamespace>
