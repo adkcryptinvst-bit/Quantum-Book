@@ -1,4 +1,4 @@
-<!-- Главное окно-заготовка этапа 1А. Каркас с графиком — этап 1Б. -->
+<!-- Главное окно. Этап 2Б: ленты сделок Binance и Bybit и окно «Диагностика». Каркас с графиком — этап 1Б. -->
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:QuantumBook.App.ViewModels"
@@ -11,26 +11,81 @@
         WindowStartupLocation="CenterScreen">
   <Window.KeyBindings>
     <KeyBinding Gesture="Ctrl+Shift+L" Command="{Binding LockCommand}" />
+    <KeyBinding Gesture="Ctrl+Shift+D" Command="{Binding DiagnosticsCommand}" />
   </Window.KeyBindings>
+  <Window.Styles>
+    <Style Selector="TextBlock.buy">
+      <Setter Property="Foreground" Value="{StaticResource QbBuy}" />
+    </Style>
+    <Style Selector="TextBlock.sell">
+      <Setter Property="Foreground" Value="{StaticResource QbSell}" />
+    </Style>
+    <Style Selector="TextBlock.tape">
+      <Setter Property="FontFamily" Value="Consolas, Cascadia Mono, monospace" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+  </Window.Styles>
   <DockPanel>
     <Border DockPanel.Dock="Bottom" Height="30" Background="{StaticResource QbSurface}"
             BorderBrush="{StaticResource QbLine}" BorderThickness="0,1,0,0" Padding="12,0">
-      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto,Auto">
         <TextBlock Classes="muted" VerticalAlignment="Center" Text="{Binding VersionText}" />
         <TextBlock Grid.Column="1" Classes="muted" Margin="16,0" VerticalAlignment="Center" Text="{Binding DataPath}" TextTrimming="CharacterEllipsis" />
         <TextBlock Grid.Column="2" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding DiskText}" />
         <TextBlock Grid.Column="3" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding MemoryText}" />
         <TextBlock Grid.Column="4" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding AutoLockText}" />
-        <Button Grid.Column="5" Classes="link" Margin="0,0,16,0" Content="Сменить пароль…" Command="{Binding ChangePasswordCommand}" />
-        <Button Grid.Column="6" Classes="link" Content="Заблокировать · Ctrl+Shift+L" Command="{Binding LockCommand}" />
+        <Button Grid.Column="5" Classes="link" Margin="0,0,16,0" Content="Диагностика · Ctrl+Shift+D" Command="{Binding DiagnosticsCommand}" />
+        <Button Grid.Column="6" Classes="link" Margin="0,0,16,0" Content="Сменить пароль…" Command="{Binding ChangePasswordCommand}" />
+        <Button Grid.Column="7" Classes="link" Content="Заблокировать · Ctrl+Shift+L" Command="{Binding LockCommand}" />
       </Grid>
     </Border>
 
-    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12" MaxWidth="520">
-      <views:QuantumMark Width="64" Height="64" HorizontalAlignment="Center" />
-      <TextBlock Classes="h2" HorizontalAlignment="Center" Text="Рабочее место Quantum Book" />
-      <TextBlock Classes="muted" FontSize="13" TextAlignment="Center" TextWrapping="Wrap"
-                 Text="Этап 1А: вход готов. Главное окно с графиком, осями и сохранением раскладки появится в этапе 1Б." />
-    </StackPanel>
+    <Grid Margin="16" RowDefinitions="Auto,*">
+      <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,0,0,12">
+        <views:QuantumMark Width="24" Height="24" Simple="True" VerticalAlignment="Center" />
+        <TextBlock Classes="h2" VerticalAlignment="Center" Text="Ленты сделок" />
+        <TextBlock Classes="muted" VerticalAlignment="Center" Text="время UTC · покупки — голубые, продажи — оранжевые · график появится в этапе 1Б" />
+      </StackPanel>
+      <ItemsControl Grid.Row="1" ItemsSource="{Binding Tapes}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <UniformGrid Rows="1" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:TapeViewModel">
+            <Border Classes="card" Margin="0,0,12,0" Padding="12">
+              <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Spacing="4" Margin="0,0,0,8">
+                  <TextBlock Classes="section" Text="{Binding Title}" />
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Ellipse Classes="dot" Classes.ok="{Binding IsOk}" Classes.limited="{Binding IsLimited}" Classes.failed="{Binding IsFailed}" VerticalAlignment="Center" />
+                    <TextBlock Classes="muted" Text="{Binding Status}" TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <Grid ColumnDefinitions="110,*,*" Margin="0,6,0,0">
+                    <TextBlock Classes="faint" Text="Время" />
+                    <TextBlock Grid.Column="1" Classes="faint" Text="Цена" HorizontalAlignment="Right" />
+                    <TextBlock Grid.Column="2" Classes="faint" Text="Объём" HorizontalAlignment="Right" />
+                  </Grid>
+                </StackPanel>
+                <ScrollViewer>
+                  <ItemsControl ItemsSource="{Binding Trades}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:TapeRow">
+                        <Grid ColumnDefinitions="110,*,*">
+                          <TextBlock Classes="tape muted" Text="{Binding Time}" />
+                          <TextBlock Grid.Column="1" Classes="tape" Classes.buy="{Binding IsBuy}" Classes.sell="{Binding !IsBuy}" Text="{Binding Price}" HorizontalAlignment="Right" />
+                          <TextBlock Grid.Column="2" Classes="tape" Classes.buy="{Binding IsBuy}" Classes.sell="{Binding !IsBuy}" Text="{Binding Qty}" HorizontalAlignment="Right" />
+                        </Grid>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </ScrollViewer>
+              </DockPanel>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </Grid>
   </DockPanel>
 </Window>

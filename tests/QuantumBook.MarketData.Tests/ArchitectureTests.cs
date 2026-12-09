@@ -5,16 +5,18 @@ using QuantumBook.MarketData.OrderBook;
 namespace QuantumBook.MarketData.Tests;
 
 /// <summary>
-/// Границы сборок (SYSTEM_ARCHITECTURE.md §4): ядро данных не знает ни бирж, ни интерфейса; адаптеры бирж не знают
-/// интерфейса. Новые сборки (Storage, Analytics, Chart, AI) добавляются в таблицу в своём этапе.
+/// Границы сборок (SYSTEM_ARCHITECTURE.md §4): ядро данных не знает ни бирж, ни хранилища, ни интерфейса; адаптеры
+/// бирж не знают хранилища и интерфейса; хранилище не знает бирж и сети. Новые сборки (Analytics, Chart, AI)
+/// добавляются в таблицу в своём этапе.
 /// </summary>
 public sealed class ArchitectureTests
 {
     private static readonly Dictionary<string, string[]> Forbidden = new()
     {
         ["QuantumBook.Core"] = ["QuantumBook.MarketData", "QuantumBook.Exchanges", "QuantumBook.App", "Avalonia"],
-        ["QuantumBook.MarketData"] = ["QuantumBook.Exchanges", "QuantumBook.App", "Avalonia", "System.Net.Http", "System.Net.WebSockets"],
-        ["QuantumBook.Exchanges"] = ["QuantumBook.App", "Avalonia"],
+        ["QuantumBook.MarketData"] = ["QuantumBook.Exchanges", "QuantumBook.Storage", "QuantumBook.App", "Avalonia", "System.Net.Http", "System.Net.WebSockets"],
+        ["QuantumBook.Exchanges"] = ["QuantumBook.Storage", "QuantumBook.App", "Avalonia"],
+        ["QuantumBook.Storage"] = ["QuantumBook.Exchanges", "QuantumBook.App", "Avalonia", "System.Net.Http", "System.Net.WebSockets"],
     };
 
     private static Assembly Load(string name) => name switch
@@ -22,6 +24,7 @@ public sealed class ArchitectureTests
         "QuantumBook.Core" => typeof(QuantumBook.Core.Common.QuantumPaths).Assembly,
         "QuantumBook.MarketData" => typeof(BookFeed).Assembly,
         "QuantumBook.Exchanges" => typeof(ExchangeStreams).Assembly,
+        "QuantumBook.Storage" => typeof(QuantumBook.Storage.RawJournal.RawJournalWriter).Assembly,
         _ => throw new ArgumentOutOfRangeException(nameof(name)),
     };
 

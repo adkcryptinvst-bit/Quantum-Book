@@ -36,7 +36,7 @@ jobs:
       - name: Тесты профиля и входа
         run: dotnet test --project tests/QuantumBook.Core.Tests/QuantumBook.Core.Tests.csproj -c Release --no-build
 
-      - name: Тесты ядра данных (пишет отчёт по эталонам)
+      - name: Тесты ядра данных, коннекторов и журнала (пишет отчёт по эталонам)
         env:
           QB_REPORT_DIR: ${{ github.workspace }}/reports
         run: dotnet test --project tests/QuantumBook.MarketData.Tests/QuantumBook.MarketData.Tests.csproj -c Release --no-build
@@ -48,7 +48,7 @@ jobs:
           python -m pip install --disable-pip-version-check --quiet jsonschema==4.26.0
           python scripts/check_schemas.py
 
-      - name: Замер ядра данных
+      - name: Замер ядра данных и сырого журнала
         run: dotnet run --project tools/QuantumBook.Bench/QuantumBook.Bench.csproj -c Release --no-build -- reports
 
       - name: Отчёты в сводку запуска

@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using QuantumBook.App.Services;
 using QuantumBook.Core.Profile;
+using QuantumBook.Exchanges.Transport;
 
 namespace QuantumBook.App.ViewModels;
 

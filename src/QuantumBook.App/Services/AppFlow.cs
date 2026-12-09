@@ -16,6 +16,7 @@ namespace QuantumBook.App.Services;
 /// Порядок окон: первый запуск или вход → подготовка → главное окно; блокировка → вход поверх скрытого главного окна.
 /// Если владелец закрывает окно, которое сейчас на переднем плане, приложение завершается.
 /// </summary>
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1001", Justification = "Сбор рынка живёт вместе с главным окном: останавливается при его закрытии и при выходе из приложения (Exit).")]
 internal sealed class AppFlow
 {
     private readonly IClassicDesktopStyleApplicationLifetime _desktop;
@@ -28,6 +29,8 @@ internal sealed class AppFlow
     private OwnerAuthService? _auth;
     private Window? _current;
     private MainWindow? _main;
+    private MarketHost? _market;
+    private DiagnosticsWindow? _diagnostics;
     private AutoLockTimer? _autoLock;
     private DispatcherTimer? _autoLockCheck;
     private bool _locked;
@@ -37,6 +40,10 @@ internal sealed class AppFlow
     public AppFlow(IClassicDesktopStyleApplicationLifetime desktop)
     {
         _desktop = desktop;
+        _desktop.Exit += (_, _) =>
+        {
+            if (_market is { } market) StopMarket(market);
+        };
         _profiles = new ProfileStore(_paths);
         _settingsStore = new SettingsStore(_paths);
         _log = new AuthLog(_paths, _time);
@@ -150,11 +157,16 @@ internal sealed class AppFlow
             return;
         }
 
-        var mainModel = new MainViewModel(_auth.Profile, _settings, () => Lock("manual"), ChangePassword);
+        // Живой сбор рынка (этап 2Б) — с входа до выхода; блокировка экрана его не останавливает.
+        _market = new MarketHost(_settings.DataPath, _paths.LogsDirectory);
+        _market.Start();
+        var market = _market;
+        var mainModel = new MainViewModel(_auth.Profile, _settings, market, () => Lock("manual"), ChangePassword, OpenDiagnostics);
         _main = new MainWindow { DataContext = mainModel };
         _main.Closed += (_, _) =>
         {
             mainModel.Dispose();
+            StopMarket(market);
             if (!_closingMainForReset)
             {
                 _desktop.Shutdown();
@@ -172,6 +184,45 @@ internal sealed class AppFlow
         mainModel.Start();
         StartAutoLock();
         HookWindowsSessionLock();
+    }
+
+    /// <summary>Останавливает сбор: дописывает журнал на диск (не дольше 10 с, чтобы выход не зависал).</summary>
+    private void StopMarket(MarketHost market)
+    {
+        if (ReferenceEquals(_market, market)) _market = null;
+        try
+        {
+            market.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(10));
+        }
+        catch (AggregateException)
+        {
+        }
+    }
+
+    private void OpenDiagnostics()
+    {
+        if (_main is null || _market is null || _locked)
+        {
+            return;
+        }
+
+        if (_diagnostics is not null)
+        {
+            _diagnostics.Activate();
+            return;
+        }
+
+        var model = new DiagnosticsViewModel(_market);
+        var window = new DiagnosticsWindow { DataContext = model };
+        window.Closed += (_, _) =>
+        {
+            model.Dispose();
+            _diagnostics = null;
+        };
+        HookActivity(window);
+        _diagnostics = window;
+        model.Start();
+        window.Show(_main);
     }
 
     private void Lock(string reason)

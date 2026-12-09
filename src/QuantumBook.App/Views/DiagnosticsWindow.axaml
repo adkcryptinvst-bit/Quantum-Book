@@ -1,0 +1,84 @@
+<!-- Окно «Диагностика» этапа 2Б (DATA_QUALITY.md §5): состояние потоков Binance и Bybit, связь, часы, журнал. -->
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QuantumBook.App.ViewModels"
+        x:Class="QuantumBook.App.Views.DiagnosticsWindow"
+        x:DataType="vm:DiagnosticsViewModel"
+        Title="Quantum Book — диагностика"
+        Icon="/Assets/quantum-book.ico"
+        Width="1280" Height="760" MinWidth="900" MinHeight="480"
+        WindowStartupLocation="CenterOwner">
+  <DockPanel Margin="16">
+    <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,12">
+      <Grid ColumnDefinitions="*,Auto,Auto">
+        <TextBlock Classes="h2" Text="Диагностика рыночных данных" VerticalAlignment="Center" />
+        <Button Grid.Column="1" Classes="qb secondary" Margin="0,0,8,0" Content="Сохранить эталон"
+                ToolTip.Tip="Последние 30 секунд каждого потока — в data\fixtures (каждый файл не больше 1 МБ)"
+                Command="{Binding SaveFixturesCommand}" />
+        <Button Grid.Column="2" Classes="qb secondary" Content="Проверить полноту за вчера"
+                ToolTip.Tip="Сверка наших сделок за вчерашний день UTC с дневным архивом биржи; отчёт — в logs\reports"
+                Command="{Binding CheckCompletenessCommand}" />
+      </Grid>
+      <TextBlock Classes="muted" TextWrapping="Wrap"
+                 Text="Время — UTC. Задержка — от публикации биржей до получения на ПК (p50 / p99, мс). Пропуск — это данные, а не тишина: он виден здесь и в журнале качества." />
+      <Border Classes="card" IsVisible="{Binding HasAction}" Padding="10,8">
+        <SelectableTextBlock Text="{Binding ActionText}" TextWrapping="Wrap" />
+      </Border>
+    </StackPanel>
+    <TextBlock DockPanel.Dock="Bottom" Classes="faint" Margin="0,8,0,0" Text="{Binding QualityText}" TextTrimming="CharacterEllipsis" />
+    <ScrollViewer HorizontalScrollBarVisibility="Auto">
+      <ItemsControl ItemsSource="{Binding Venues}">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:VenueRow">
+            <Border Classes="card" Margin="0,0,0,12" Padding="12">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="section" Text="{Binding Title}" />
+                <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding Connection}" />
+                <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding Clock}" />
+                <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding Pipeline}" />
+                <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding Journal}" />
+                <Grid Margin="0,8,0,2" ColumnDefinitions="230,150,70,110,100,70,70,70,70,70,110,*">
+                  <TextBlock Classes="faint" Text="Поток" />
+                  <TextBlock Grid.Column="1" Classes="faint" Text="Состояние" />
+                  <TextBlock Grid.Column="2" Classes="faint" Text="Кадр/с" />
+                  <TextBlock Grid.Column="3" Classes="faint" Text="Задержка, мс" />
+                  <TextBlock Grid.Column="4" Classes="faint" Text="Пропуски" />
+                  <TextBlock Grid.Column="5" Classes="faint" Text="Пересинх." />
+                  <TextBlock Grid.Column="6" Classes="faint" Text="Повторы" />
+                  <TextBlock Grid.Column="7" Classes="faint" Text="Опоздали" />
+                  <TextBlock Grid.Column="8" Classes="faint" Text="Ошибки" />
+                  <TextBlock Grid.Column="9" Classes="faint" Text="Догружено" />
+                  <TextBlock Grid.Column="10" Classes="faint" Text="Последнее" />
+                  <TextBlock Grid.Column="11" Classes="faint" Text="Причина" />
+                </Grid>
+                <ItemsControl ItemsSource="{Binding Streams}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:StreamRow">
+                      <Grid Margin="0,2" ColumnDefinitions="230,150,70,110,100,70,70,70,70,70,110,*">
+                        <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                          <Ellipse Classes="dot" Classes.ok="{Binding IsOk}" Classes.limited="{Binding IsLimited}" Classes.failed="{Binding IsFailed}" VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding State}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="2" Text="{Binding Rate}" />
+                        <TextBlock Grid.Column="3" Text="{Binding Latency}" />
+                        <TextBlock Grid.Column="4" Text="{Binding Gaps}" />
+                        <TextBlock Grid.Column="5" Text="{Binding Resyncs}" />
+                        <TextBlock Grid.Column="6" Text="{Binding Duplicates}" />
+                        <TextBlock Grid.Column="7" Text="{Binding Late}" />
+                        <TextBlock Grid.Column="8" Text="{Binding ParseErrors}" />
+                        <TextBlock Grid.Column="9" Text="{Binding Backfilled}" />
+                        <TextBlock Grid.Column="10" Text="{Binding LastEvent}" />
+                        <TextBlock Grid.Column="11" Classes="muted" Text="{Binding Reason}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Reason}" />
+                      </Grid>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </ScrollViewer>
+  </DockPanel>
+</Window>

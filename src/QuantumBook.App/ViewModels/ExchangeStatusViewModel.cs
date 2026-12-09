@@ -1,6 +1,7 @@
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using QuantumBook.App.Services;
+using QuantumBook.Exchanges.Transport;
 
 namespace QuantumBook.App.ViewModels;
 
