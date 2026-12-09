@@ -39,6 +39,9 @@ internal sealed class UpdateService : IAsyncDisposable
 
     public BuildInfo Current { get; }
 
+    /// <summary>Новая сборка установлена (путь к exe); вызывается из фонового потока.</summary>
+    public event Action<string>? Installed;
+
     public string Status => Volatile.Read(ref _status);
 
     public UpdateState State => Volatile.Read(ref _state);
@@ -104,6 +107,7 @@ internal sealed class UpdateService : IAsyncDisposable
             }
 
             Volatile.Write(ref _state, result.State);
+            if (result.Installed is not null && result.State.PendingExe is { } installed) Installed?.Invoke(installed);
             Volatile.Write(ref _status, message);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
@@ -172,6 +176,7 @@ internal static class UpdateCommands
             return 4;
         }
 
+        Autostart.RetargetIfEnabled(exe);
         return Shortcuts.PointTo(exe, paths.AppDirectory).Count == 0 ? 0 : 5;
     }
 

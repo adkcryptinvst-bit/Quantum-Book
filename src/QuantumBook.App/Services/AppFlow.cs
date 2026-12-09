@@ -14,10 +14,11 @@ namespace QuantumBook.App.Services;
 
 /// <summary>
 /// Порядок окон: первый запуск или вход → подготовка → главное окно; блокировка → вход поверх скрытого главного окна.
-/// Если владелец закрывает окно, которое сейчас на переднем плане, приложение завершается.
+/// Запись рынка (этап 4А) идёт с запуска приложения, ещё до входа (Q16), и до явного «Выхода»: закрытие окна
+/// сворачивает приложение в значок у часов. Без записи (первый запуск, ошибка профиля) закрытие окна — выход.
 /// </summary>
-[System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1001", Justification = "Сбор рынка живёт вместе с главным окном: останавливается при его закрытии и при выходе из приложения (Exit).")]
-internal sealed class AppFlow
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1001", Justification = "Сбор рынка, значок у часов и обновления живут с запуска до выхода из приложения: освобождаются в ExitApplication и в Exit.")]
+internal sealed class AppFlow : ITrayActions
 {
     private readonly IClassicDesktopStyleApplicationLifetime _desktop;
     private readonly QuantumPaths _paths = QuantumPaths.FromEnvironment();
@@ -34,17 +35,26 @@ internal sealed class AppFlow
     private DiagnosticsWindow? _diagnostics;
     private AutoLockTimer? _autoLock;
     private DispatcherTimer? _autoLockCheck;
+    private readonly bool _autostarted;
+    private TrayController? _tray;
     private bool _locked;
     private bool _closingMainForReset;
     private bool _sessionHooked;
+    private bool _exiting;
 
     public AppFlow(IClassicDesktopStyleApplicationLifetime desktop)
     {
         _desktop = desktop;
+        _autostarted = desktop.Args?.Contains(Autostart.Argument) == true;
         _updates = new UpdateService(_paths);
+        _updates.Installed += _ => Dispatcher.UIThread.Post(ApplyRecordingSettings);
         _desktop.Exit += (_, _) =>
         {
+            _exiting = true;
             if (_market is { } market) StopMarket(market);
+            NativeMethods.KeepSystemAwake(false);
+            _tray?.Dispose();
+            _tray = null;
             _updates.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(3));
         };
         _profiles = new ProfileStore(_paths);
@@ -65,7 +75,14 @@ internal sealed class AppFlow
                 break;
             case ProfileLoadStatus.Loaded:
                 _auth = new OwnerAuthService(_profiles, loaded.Profile!, _time, _log);
-                ShowLogin(unlock: false);
+
+                // Рынок пишется сразу, до входа: данные публичные, вход защищает только окна (Q16).
+                StartMarket();
+                if (!_autostarted)
+                {
+                    ShowLogin(unlock: false);
+                }
+
                 break;
             default:
                 ShowProblem(loaded);
@@ -73,12 +90,31 @@ internal sealed class AppFlow
         }
     }
 
-    public void BringToFront()
+    /// <summary>Повторный запуск exe и щелчок по значку у часов: показать то окно, которое сейчас уместно.</summary>
+    public void BringToFront() => ShowWindow();
+
+    public void ShowWindow()
     {
+        if (_exiting)
+        {
+            return;
+        }
+
         var window = _current;
         if (window is null)
         {
-            return;
+            if (_auth is null)
+            {
+                return;
+            }
+
+            if (_main is null || _locked)
+            {
+                ShowLogin(unlock: _main is not null);
+                return;
+            }
+
+            window = _current = _main;
         }
 
         if (window.WindowState == WindowState.Minimized)
@@ -88,6 +124,102 @@ internal sealed class AppFlow
 
         window.Show();
         window.Activate();
+    }
+
+    public void ShowDiagnostics()
+    {
+        ShowWindow();
+        if (_main is { IsVisible: true } && !_locked)
+        {
+            OpenDiagnostics();
+        }
+    }
+
+    public void Exit() => ExitApplication();
+
+    public void SetStartWithWindows(bool value) => ChangeSettings(_settings with { StartWithWindows = value });
+
+    public void SetKeepAwake(bool value) => ChangeSettings(_settings with { KeepAwakeWhileRecording = value });
+
+    public void SetRunInBackground(bool value) => ChangeSettings(_settings with { RunInBackground = value });
+
+    private bool KeepsRecordingInBackground => _settings.RunInBackground && _market is not null && !_exiting;
+
+    private void ChangeSettings(AppSettings settings)
+    {
+        _settings = settings;
+        try
+        {
+            _settingsStore.Save(settings);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            // Настройка действует до выхода; сохранить не удалось — при следующем запуске будет прежняя.
+        }
+
+        ApplyRecordingSettings();
+    }
+
+    /// <summary>Сон Windows и автозапуск — по настройкам; автозапуск указывает на самую новую установленную версию.</summary>
+    private void ApplyRecordingSettings()
+    {
+        NativeMethods.KeepSystemAwake(_market is not null && _settings.KeepAwakeWhileRecording && !_exiting);
+        var exe = _updates.PendingExe ?? Environment.ProcessPath;
+        if (OperatingSystem.IsWindows() && exe is not null)
+        {
+            Autostart.Apply(_settings.StartWithWindows, exe);
+        }
+    }
+
+    /// <summary>Запуск записи рынка (один раз за работу приложения) и значка у часов.</summary>
+    private void StartMarket()
+    {
+        if (_market is not null || _exiting)
+        {
+            return;
+        }
+
+        _market = new MarketHost(_settings.DataPath, _paths.LogsDirectory);
+        _market.Start();
+        _tray ??= new TrayController(this, () => _market, _settings.StartWithWindows, _settings.KeepAwakeWhileRecording, _settings.RunInBackground);
+        ApplyRecordingSettings();
+    }
+
+    /// <summary>Выход: запись дописывается на диск (не дольше 10 с), значок убирается, сон снова разрешён.</summary>
+    private void ExitApplication()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
+        _exiting = true;
+        _tray?.Dispose();
+        _tray = null;
+        if (_market is { } market)
+        {
+            StopMarket(market);
+        }
+
+        NativeMethods.KeepSystemAwake(false);
+        _desktop.Shutdown();
+    }
+
+    /// <summary>Закрыто окно переднего плана: при идущей записи остаёмся значком у часов, иначе выходим.</summary>
+    private void OnForegroundClosed()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
+        if (KeepsRecordingInBackground)
+        {
+            _current = null;
+            return;
+        }
+
+        ExitApplication();
     }
 
     private void ShowFirstRun()
@@ -161,19 +293,34 @@ internal sealed class AppFlow
             return;
         }
 
-        // Живой сбор рынка (этап 2Б) — с входа до выхода; блокировка экрана его не останавливает.
-        _market = new MarketHost(_settings.DataPath, _paths.LogsDirectory);
-        _market.Start();
-        var market = _market;
+        // Запись обычно уже идёт с запуска (до входа); после первого запуска профиля — начинается здесь.
+        StartMarket();
+        var market = _market!;
         var mainModel = new MainViewModel(_auth.Profile, _settings, market, _updates, () => Lock("manual"), ChangePassword, OpenDiagnostics, RestartToNewVersion);
-        _main = new MainWindow { DataContext = mainModel };
-        _main.Closed += (_, _) =>
+        var main = new MainWindow { DataContext = mainModel };
+        _main = main;
+        main.Closing += (_, e) =>
+        {
+            if (_closingMainForReset || !KeepsRecordingInBackground)
+            {
+                return;
+            }
+
+            // Закрытие окна при идущей записи — в значок у часов; остановка записи — только «Выход».
+            e.Cancel = true;
+            foreach (var owned in main.OwnedWindows.ToList())
+            {
+                owned.Close();
+            }
+
+            main.Hide();
+        };
+        main.Closed += (_, _) =>
         {
             mainModel.Dispose();
-            StopMarket(market);
             if (!_closingMainForReset)
             {
-                _desktop.Shutdown();
+                ExitApplication();
             }
         };
         HookActivity(_main);
@@ -240,14 +387,7 @@ internal sealed class AppFlow
             return;
         }
 
-        if (_main is { } main)
-        {
-            main.Close();
-        }
-        else
-        {
-            _desktop.Shutdown();
-        }
+        ExitApplication();
     }
 
     private void Lock(string reason)
@@ -264,8 +404,17 @@ internal sealed class AppFlow
             owned.Close();
         }
 
+        // Окно было свёрнуто в значок у часов — окно входа не всплывает само, оно покажется по щелчку на значке.
+        var visible = _main.IsVisible;
         _main.Hide();
-        ShowLogin(unlock: true);
+        if (visible)
+        {
+            ShowLogin(unlock: true);
+        }
+        else
+        {
+            _current = null;
+        }
     }
 
     private void ResetProfile()
@@ -321,7 +470,7 @@ internal sealed class AppFlow
         {
             if (ReferenceEquals(_current, window))
             {
-                _desktop.Shutdown();
+                OnForegroundClosed();
             }
         };
         window.Show();
