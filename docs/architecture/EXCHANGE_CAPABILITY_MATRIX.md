@@ -21,7 +21,7 @@
 | История OI REST `/v5/market/open-interest` | ✅ | интервалы 5min…1d, до 200 за запрос, курсор; глубина — до запуска символа |
 | История funding REST | ✅ | `/v5/market/funding/history` |
 | Свечи REST `/v5/market/kline` | ✅ | до 1 000 за запрос (проверено в v1) |
-| История стакана (L2 за прошлые дни) | ❓ | на странице history-data Bybit, по сторонним источникам, есть архивы стакана; официально не подтверждено → проверка вручную |
+| История стакана (L2 за прошлые дни) | ✅ | дневные архивы (снимок + изменения): `quote-saver.bycsi.com/orderbook/linear/{S}/{дата}_{S}_ob{N}.data.zip`. Проба с ПК ADK 2026-12-09 для BTCUSDT: 2026-12-08 — только `ob200` (303 МБ), 2025-06-01 и 2024-01-01 — `ob500` (≈ 210 МБ), 2023-06-01 — `ob500` (104 МБ), 2023-01-01 — нет. Формат строк — разобрать в 4Б (по [NautilusTrader](https://nautilustrader.io/docs/latest/tutorials/backtest_orderbook_bybit/)) |
 | MBO (заявки по одной) | ❌ | только агрегат по цене |
 
 ## 2. Binance
@@ -55,10 +55,12 @@
 | Биржа | Поток | Условие |
 |---|---|---|
 | Kraken spot | WebSocket v2 `level3` — отдельные заявки (add/modify/delete), глубина 10/100/1000 | **нужен токен API** |
-| Coinbase Exchange | `full` и `level3` | **нужна аутентификация** |
+| Coinbase Exchange | `full` и `level3` | **нужна аутентификация** (без ключа — только `matches` и `level2_batch`) |
+| **Kraken Futures** | История API `GET /api/history/v3/market/{tradeable}/orders` — события заявок (выставлена, изменена, снята; номер заявки, сторона, цена, объём) и `…/executions` — сделки с заявками мейкера и тейкера | **без ключа**; до 1 000 событий за запрос, курсор `next-continuation-token`; события заявок с 2022-03-22, сделки с 2022-03-23; виды событий OrderPlaced/Cancelled/Updated/Rejected; в пике ≈ 1 000 событий за 0,6 с; заголовков лимитов нет (проба с ПК ADK 2026-12-09) |
 
-Вывод: на Bybit и Binance MBO нет; там, где он есть, нужен ключ API, что противоречит текущему правилу.
-Решение — в `docs/OPEN_QUESTIONS.md` (вопрос Q7). До решения MBO не делаем и **не имитируем** по L2.
+Вывод: на Bybit и Binance MBO нет. Живой MBO Kraken spot и Coinbase требует ключ API, что противоречит текущему
+правилу (Q7). Без ключа отдельные заявки есть только в истории Kraken Futures (проверено по документации 2026-12-09) —
+план этапа 4В, решение Q15. MBO по L2 **не имитируем**.
 
 ## 4. Поведение, когда актуальность стакана нельзя подтвердить
 | Случай | Состояние | Что видит пользователь |
@@ -85,7 +87,10 @@
   [spot streams](https://developers.binance.com/en/docs/products/spot/web-socket-streams),
   листинг `data.binance.vision` (S3, проверен 2026-12-08).
 - MBO: [Kraken level3](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/level3),
-  [Coinbase channels](https://docs.cdp.coinbase.com/exchange/websocket-feed/channels).
+  [Coinbase channels](https://docs.cdp.coinbase.com/exchange/websocket-feed/channels),
+  [Kraken Futures public order events](https://docs.kraken.com/api-reference/market-history/get-public-order-events),
+  [Kraken Futures public executions](https://docs.kraken.com/api-reference/market-history/get-public-execution-events),
+  [Kraken: исторические данные](https://docs.kraken.com/exchange/guides/general/historical-data) (массовых архивов нет).
 - Сторонний (не официальный): [Tardis — Bybit](https://docs.tardis.dev/historical-data-details/bybit) — даты каналов.
 
 ## 6. Критерии приёмки
