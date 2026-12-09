@@ -16,19 +16,46 @@ public sealed record SegmentScan(string Path, SegmentHeader Header, int Blocks, 
 /// <summary>Чтение сегментов: блок за блоком с проверкой CRC; повреждённый блок и всё после него не читаются.</summary>
 public static class SegmentReader
 {
-    public static SegmentScan Scan(string path)
+    public static SegmentScan Scan(string path) => Scan(path, null);
+
+    /// <summary>
+    /// Проверка с продолжением: <paramref name="resume"/> — прошлый итог того же файла. Файлы только дописываются, поэтому
+    /// проверяются лишь новые блоки после его конца. Если там не начало целого блока (файл заменён или укорочен) —
+    /// файл проверяется заново целиком.
+    /// </summary>
+    public static SegmentScan Scan(string path, SegmentScan? resume)
     {
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
         var length = file.Length;
         var start = new byte[Math.Min(length, 4096)];
         file.ReadExactly(start);
         var headerLength = SegmentFormat.ReadFileHeader(start, out var header);
         if (headerLength < 0) return new SegmentScan(path, default, 0, 0, 0, length, null, null, "не файл сегмента или неизвестная версия");
 
-        var blocks = 0;
-        long records = 0;
-        long? first = null, last = null;
-        var position = (long)headerLength;
+        var from = new SegmentScan(path, header, 0, 0, headerLength, length, null, null, null);
+        if (resume is { Blocks: > 0 } r && r.Header == header && r.ValidLength > headerLength && r.ValidLength <= length) from = r;
+        var scan = Continue(file, path, length, from);
+        if (from.ValidLength > headerLength && scan.ValidLength == from.ValidLength && scan.Problem is { } problem && !IsUnfinished(problem))
+        {
+            scan = Continue(file, path, length, new SegmentScan(path, header, 0, 0, headerLength, length, null, null, null));
+        }
+
+        return scan;
+    }
+
+    /// <summary>Незаконченный последний блок: у файла, в который ещё пишут, это не ошибка, а блок в пути на диск.</summary>
+    public static bool IsUnfinished(string problem) => problem is UnfinishedHeader or UnfinishedBlock;
+
+    internal const string UnfinishedHeader = "незаконченный заголовок блока";
+    internal const string UnfinishedBlock = "незаконченный блок";
+
+    private static SegmentScan Continue(FileStream file, string path, long length, SegmentScan from)
+    {
+        var blocks = from.Blocks;
+        var records = from.Records;
+        var first = from.FirstTimeUs;
+        var last = from.LastTimeUs;
+        var position = from.ValidLength;
         string? problem = null;
         var head = new byte[SegmentFormat.BlockHeaderSize];
         byte[] data = [];
@@ -36,7 +63,7 @@ public static class SegmentReader
         {
             if (length - position < SegmentFormat.BlockHeaderSize)
             {
-                problem = "незаконченный заголовок блока";
+                problem = UnfinishedHeader;
                 break;
             }
 
@@ -50,7 +77,7 @@ public static class SegmentReader
 
             if (length - position - SegmentFormat.BlockHeaderSize < block.CompressedLength)
             {
-                problem = "незаконченный блок";
+                problem = UnfinishedBlock;
                 break;
             }
 
@@ -69,7 +96,7 @@ public static class SegmentReader
             position += SegmentFormat.BlockHeaderSize + block.CompressedLength;
         }
 
-        return new SegmentScan(path, header, blocks, records, position, length, first, last, problem);
+        return new SegmentScan(path, from.Header, blocks, records, position, length, first, last, problem);
     }
 
     public static IEnumerable<TradeEvent> ReadTrades(string path, long fromUs = long.MinValue, long toUs = long.MaxValue)
@@ -140,62 +167,143 @@ public static class SegmentReader
 /// <summary>Перенос сегментов (пересборка из журнала пишет во временную папку, потом переносит дни).</summary>
 public static class SegmentMerge
 {
+    /// <summary>Суффикс подготовленного файла рядом с файлом дня.</summary>
+    public const string MergedSuffix = ".merge";
+
     /// <summary>
-    /// Ставит записи <paramref name="source"/> перед записями <paramref name="destination"/>: если файла назначения нет —
-    /// просто перемещает. Пересборка восстанавливает то, что было записано раньше живой записи этого дня, поэтому её
-    /// блоки идут первыми, и книга читается по порядку. Блоки самостоятельны, заголовки обоих файлов должны совпадать.
-    /// Файл назначения заменяется целиком через временный файл; источник удаляется.
+    /// Ставит записи <paramref name="source"/> перед записями <paramref name="destination"/> сразу (подготовка и замена
+    /// подряд). Только когда файл дня никто не пишет; при живой записи — <see cref="Prepare"/> здесь и
+    /// <see cref="MarketStore.CommitMergeAsync"/> в потоке записи.
     /// </summary>
-    public static void PrependTo(string source, string destination)
+    /// <returns><see langword="false"/> — соединять нечего: источник пуст или его записи уже есть в файле дня.</returns>
+    public static bool PrependTo(string source, string destination, CancellationToken cancel = default)
+    {
+        var merge = Prepare(source, destination, cancel);
+        if (merge is null) return false;
+        Commit(merge);
+        return true;
+    }
+
+    /// <summary>
+    /// Тяжёлая часть: пишет рядом с файлом дня <c>*.merge</c> = заголовок + блоки источника + целые блоки файла дня на
+    /// этот момент. Файл дня не меняется и не блокируется: живая запись может его дописывать.
+    /// Пересборка восстанавливает то, что было раньше живой записи, поэтому её блоки идут первыми и книга читается
+    /// по порядку. Если файл дня начинается не позже конца источника, записи источника уже в нём (соединение
+    /// прошло раньше) — возвращает <see langword="null"/>, и повтор после сбоя ничего не задваивает.
+    /// </summary>
+    public static PreparedMerge? Prepare(string source, string destination, CancellationToken cancel = default)
     {
         var from = SegmentReader.Scan(source);
         if (from.ValidLength == 0) throw new InvalidDataException($"{source}: {from.Problem}");
+        if (from.Blocks == 0) return null;
+        SegmentScan? to = null;
+        if (File.Exists(destination))
+        {
+            to = SegmentReader.Scan(destination);
+            if (to.ValidLength == 0 || to.Header != from.Header) throw new InvalidDataException($"{destination}: другой заголовок, соединить нельзя");
+            if (to.FirstTimeUs is { } first && first <= from.LastTimeUs) return null;
+        }
+
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
-        if (!File.Exists(destination))
+        var merged = destination + MergedSuffix;
+        try
         {
-            if (from.DamagedTail > 0)
+            using (var output = new FileStream(merged, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
             {
-                using var cut = new FileStream(source, FileMode.Open, FileAccess.Write, FileShare.None);
-                cut.SetLength(from.ValidLength);
+                output.Write(SegmentFormat.FileHeader(from.Header.Kind, from.Header.Instrument, from.Header.Day, from.Header.Variant));
+                CopyBlocks(source, null, from.ValidLength, output, cancel);
+                if (to is not null) CopyBlocks(destination, null, to.ValidLength, output, cancel);
+                output.Flush(flushToDisk: true);
             }
-
-            File.Move(source, destination);
-            return;
         }
-
-        var to = SegmentReader.Scan(destination);
-        if (to.ValidLength == 0 || to.Header != from.Header) throw new InvalidDataException($"{destination}: другой заголовок, соединить нельзя");
-        var merged = destination + ".merge";
-        using (var output = new FileStream(merged, FileMode.Create, FileAccess.Write, FileShare.None))
+        catch
         {
-            output.Write(SegmentFormat.FileHeader(from.Header.Kind, from.Header.Instrument, from.Header.Day, from.Header.Variant));
-            CopyBlocks(source, from.ValidLength, output);
-            CopyBlocks(destination, to.ValidLength, output);
-            output.Flush(flushToDisk: true);
+            DeleteQuietly(merged);
+            throw;
         }
 
-        File.Move(merged, destination, overwrite: true);
-        File.Delete(source);
+        return new PreparedMerge(source, destination, merged, from.Header, to);
     }
 
-    private static void CopyBlocks(string path, long validLength, FileStream output)
+    /// <summary>
+    /// Замена: дописанное в файл дня после подготовки переносится в конец <c>*.merge</c>, затем он становится файлом
+    /// дня, а источник удаляется. Вызывать там, где файл дня в это время никто не пишет (поток записи хранилища).
+    /// </summary>
+    public static void Commit(PreparedMerge merge)
     {
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        var start = new byte[Math.Min(validLength, 4096)];
-        input.ReadExactly(start);
-        var headerLength = SegmentFormat.ReadFileHeader(start, out _);
-        input.Position = headerLength;
-        var remaining = validLength - headerLength;
+        ArgumentNullException.ThrowIfNull(merge);
+        try
+        {
+            if (File.Exists(merge.Destination))
+            {
+                // Файла не было при подготовке — его создала живая запись: переносится целиком.
+                var now = SegmentReader.Scan(merge.Destination, merge.DestinationScan);
+                if (now.Header != merge.Header) throw new InvalidDataException($"{merge.Destination}: другой заголовок, соединить нельзя");
+                var copied = merge.DestinationScan?.ValidLength ?? 0;
+                if (now.ValidLength < copied) throw new InvalidDataException($"{merge.Destination}: файл дня укоротился после подготовки, соединение отменено");
+                if (now.ValidLength > copied)
+                {
+                    using var output = new FileStream(merge.Merged, FileMode.Append, FileAccess.Write, FileShare.None, 1 << 16);
+                    CopyBlocks(merge.Destination, copied == 0 ? null : copied, now.ValidLength, output, CancellationToken.None);
+                    output.Flush(flushToDisk: true);
+                }
+            }
+
+            File.Move(merge.Merged, merge.Destination, overwrite: true);
+        }
+        catch
+        {
+            DeleteQuietly(merge.Merged);
+            throw;
+        }
+
+        DeleteQuietly(merge.Source);
+    }
+
+    /// <summary>Байты блоков файла: с конца заголовка (или с <paramref name="from"/>) до <paramref name="validLength"/>.</summary>
+    private static void CopyBlocks(string path, long? from, long validLength, FileStream output, CancellationToken cancel)
+    {
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
+        long position;
+        if (from is { } start)
+        {
+            position = start;
+        }
+        else
+        {
+            var head = new byte[Math.Min(validLength, 4096)];
+            input.ReadExactly(head);
+            position = SegmentFormat.ReadFileHeader(head, out _);
+            if (position < 0) throw new InvalidDataException($"{path}: не файл сегмента");
+        }
+
+        input.Position = position;
+        var remaining = validLength - position;
         var buffer = new byte[1 << 20];
         while (remaining > 0)
         {
+            cancel.ThrowIfCancellationRequested();
             var n = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
             if (n <= 0) throw new EndOfStreamException(path);
             output.Write(buffer, 0, n);
             remaining -= n;
         }
     }
+
+    private static void DeleteQuietly(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
 }
+
+/// <summary>Подготовленное соединение (<see cref="SegmentMerge.Prepare"/>): что уже скопировано из файла дня.</summary>
+public sealed record PreparedMerge(string Source, string Destination, string Merged, SegmentHeader Header, SegmentScan? DestinationScan);
 
 /// <summary>
 /// Дописывание одного файла сегмента. Открывает файл дня (существующий проверяет и отрезает повреждённый хвост),

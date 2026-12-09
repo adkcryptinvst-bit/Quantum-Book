@@ -30,7 +30,7 @@ public sealed class ActorRunner : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(clockUs);
         _actor = actor;
         _clockUs = clockUs;
-        _tick = tick ?? TimeSpan.FromMilliseconds(250);
+        _tick = tick ?? DefaultTick;
         _channel = Channel.CreateBounded<ActorInput>(new BoundedChannelOptions(capacity)
         {
             SingleReader = true,
@@ -38,6 +38,9 @@ public sealed class ActorRunner : IAsyncDisposable
             FullMode = BoundedChannelFullMode.Wait,
         });
     }
+
+    /// <summary>Такт таймера актора вживую; повтор из журнала тактирует так же (по времени получения).</summary>
+    public static readonly TimeSpan DefaultTick = TimeSpan.FromMilliseconds(250);
 
     public InstrumentActor Actor => _actor;
 

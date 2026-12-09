@@ -111,17 +111,41 @@ public sealed class MarketHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// Через минуту после запуска (живые соединения уже подняты) — пересборка прошлых дней, которых нет в хранилище,
-    /// из сырого журнала (<see cref="JournalRebuild"/>). Идёт в фоне; запись не прерывает.
+    /// Через минуту после запуска (живые соединения уже подняты) и дальше раз в час — пересборка прошлых дней, которых
+    /// нет в хранилище, из сырого журнала (<see cref="JournalRebuild"/>). Идёт в фоне; запись не прерывает. Так и день,
+    /// отложенный из-за свежих файлов, и день перехода, ставший вчерашним, пересоберутся без перезапуска.
     /// </summary>
     private async Task RebuildAsync(MarketVenue venue)
     {
+        var wait = TimeSpan.FromMinutes(1);
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(wait, _stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            await RebuildOnceAsync(venue).ConfigureAwait(false);
+            wait = TimeSpan.FromHours(1);
+        }
+    }
+
+    private async Task RebuildOnceAsync(MarketVenue venue)
+    {
         try
         {
-            await Task.Delay(TimeSpan.FromMinutes(1), _stop.Token).ConfigureAwait(false);
             var now = DateTime.UtcNow;
             var plan = JournalRebuild.Plan(_dataRoot, venue.Id, DateOnly.FromDateTime(now), now);
-            if (plan.Count == 0) return;
+            if (plan.Count == 0)
+            {
+                JournalRebuild.CleanTemp(_dataRoot, venue.Id);
+                return;
+            }
+
             var spec = venue.Session?.Spec ?? InstrumentLoader.ReadCache(_dataRoot, venue.Id);
             if (spec is null)
             {
@@ -131,15 +155,19 @@ public sealed class MarketHost : IAsyncDisposable
 
             var days = string.Join(", ", plan.Select(p => p.Day.ToString("dd.MM", CultureInfo.InvariantCulture) + (p.BeforeRecvUs is null ? string.Empty : " (часть)")));
             venue.Rebuild = $"пересборка из журнала: {days}…";
-            var result = await Task.Run(() => JournalRebuild.Rebuild(_dataRoot, spec, plan, new InlineProgress(m => venue.Rebuild = m), _stop.Token)).ConfigureAwait(false);
-            venue.Rebuild = $"пересобрано из журнала: {days}, записей журнала {result.Records.ToString("N0", CultureInfo.GetCultureInfo("ru-RU"))}, сессий {result.Sessions}"
-                            + (result.Problems.Count > 0 ? " · ПРОБЛЕМЫ: " + string.Join("; ", result.Problems) : string.Empty);
+            var result = await Task.Run(() => JournalRebuild.RebuildAsync(_dataRoot, spec, plan, venue.Store, new InlineProgress(m => venue.Rebuild = m), _stop.Token)).ConfigureAwait(false);
+            venue.Rebuild = (result.Problems.Count > 0 ? "пересборка из журнала: " : "пересобрано из журнала: ")
+                            + $"{days}, записей журнала {result.Records.ToString("N0", CultureInfo.GetCultureInfo("ru-RU"))}, сессий {result.Sessions}"
+                            + (result.Problems.Count > 0 ? " · ПРОБЛЕМЫ: " + string.Join("; ", result.Problems) : string.Empty)
+                            + (result.Notes.Count > 0 ? " · " + string.Join("; ", result.Notes) : string.Empty);
         }
         catch (OperationCanceledException)
         {
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
+            // Любой сбой пересборки — видимая строка в «Диагностике», а не упавшая задача: остановка записи
+            // дожидается всех задач и должна дописать журнал и хранилище.
             venue.Rebuild = "пересборка из журнала не удалась: " + exception.Message;
         }
     }

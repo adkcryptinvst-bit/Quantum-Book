@@ -140,16 +140,82 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
     private bool Enqueue(in StoreItem item)
     {
         if (_queue.Writer.TryWrite(item)) return true;
-        if (_options.WaitWhenFull)
-        {
-            while (_queue.Writer.WaitToWriteAsync().AsTask().GetAwaiter().GetResult())
-            {
-                if (_queue.Writer.TryWrite(item)) return true;
-            }
-        }
-
+        if (_options.WaitWhenFull && WaitForRoom(item)) return true;
         Interlocked.Increment(ref _lost);
         return false;
+    }
+
+    /// <summary>
+    /// Ждёт места в очереди, пока поток записи жив: если он остановился (сбой, закрытие), ждать нечего — запись
+    /// считается потерянной, а не вешает пересборку и остановку программы.
+    /// </summary>
+    private bool WaitForRoom(StoreItem item)
+    {
+        while (!_loop.IsCompleted)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            try
+            {
+                if (!_queue.Writer.WaitToWriteAsync(timeout.Token).AsTask().GetAwaiter().GetResult()) return false;
+            }
+            catch (OperationCanceledException)
+            {
+                continue;
+            }
+
+            if (_queue.Writer.TryWrite(item)) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Пересборка из журнала: заменить файл дня подготовленным (<see cref="SegmentMerge.Prepare"/>) в потоке записи.
+    /// Открытый файл дня сначала закрывается (его блоки дописаны), дописанное после подготовки переносится — живая
+    /// запись в это время не пишет этот файл, а следующая её запись откроет его заново.
+    /// </summary>
+    public Task CommitMergeAsync(PreparedMerge merge, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(merge);
+        if (merge.Header.Instrument != _instrument) throw new ArgumentException($"{merge.Destination}: файл другого инструмента", nameof(merge));
+        var request = new MergeRequest(merge);
+        var item = new StoreItem(merge.Header.Kind, merge.Header.Variant, merge.Header.Day, 0, request);
+        if (!_queue.Writer.TryWrite(item) && !WaitForRoom(item)) throw new IOException("хранилище закрыто: соединение с файлом дня не выполнено");
+        return WaitAsync(request, cancel);
+    }
+
+    private async Task WaitAsync(MergeRequest request, CancellationToken cancel)
+    {
+        var first = await Task.WhenAny(request.Done.Task, _loop).WaitAsync(cancel).ConfigureAwait(false);
+        if (first != request.Done.Task && !request.Done.Task.IsCompleted) throw new IOException("поток записи хранилища остановился: соединение с файлом дня не выполнено");
+        await request.Done.Task.ConfigureAwait(false);
+    }
+
+    private sealed class MergeRequest(PreparedMerge merge)
+    {
+        public PreparedMerge Merge { get; } = merge;
+
+        public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private void Commit(in StoreItem item, MergeRequest request)
+    {
+        var key = (item.Kind, item.Variant, item.Day);
+        if (_open.TryGetValue(key, out var appender))
+        {
+            Close(appender);
+            lock (_statusLock) _open.Remove(key);
+        }
+
+        try
+        {
+            SegmentMerge.Commit(request.Merge);
+            request.Done.TrySetResult();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            request.Done.TrySetException(e);
+        }
     }
 
     private async Task RunAsync()
@@ -180,6 +246,12 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
 
     private void Append(in StoreItem item)
     {
+        if (item.Record is MergeRequest request)
+        {
+            Commit(item, request);
+            return;
+        }
+
         var key = (item.Kind, item.Variant, item.Day);
         if (!_open.TryGetValue(key, out var appender))
         {
