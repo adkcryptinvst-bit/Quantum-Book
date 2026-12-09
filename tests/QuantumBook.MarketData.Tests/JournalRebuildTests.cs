@@ -38,22 +38,33 @@ public sealed class JournalRebuildTests : IDisposable
     private static string Agg(long id, long timeUs, string price, string qty)
         => $$$"""{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":{{{Ms(timeUs)}}},"a":{{{id}}},"s":"BTCUSDT","p":"{{{price}}}","q":"{{{qty}}}","f":{{{id * 3}}},"l":{{{id * 3}}},"T":{{{Ms(timeUs)}}},"m":false}}""";
 
-    /// <summary>Одна сессия записи: подключение (номера 1 и 2), стакан со снимком, сделки (номера с 3).</summary>
-    private static List<ActorInput> Session(long t0, long firstTrade, long u0)
+    /// <summary>
+    /// Одна сессия записи: подключение (номера 1 и 2), стакан со снимком, сделки (номера с 3). <paramref name="skewUs"/> —
+    /// насколько часы биржи впереди часов ПК.
+    /// </summary>
+    private static List<ActorInput> Session(long t0, long firstTrade, long u0, long skewUs = 0)
     {
         var seq = 2L;
+        var x = t0 + skewUs;
         RawFrame F(StreamKey s, long dt, string json, EventSource source = EventSource.Ws) => Frames.Of(s, t0 + dt, ++seq, json, source);
         return
         [
             ActorInput.Up(Book, t0),
             ActorInput.Up(Trades, t0),
-            ActorInput.OfFrame(F(Book, 100_000, Depth(u0 + 1, u0 + 10, u0, t0 + 50_000, """["60000.0","1.000"]""", """["60000.1","2.000"]"""))),
-            ActorInput.OfFrame(F(Book, 200_000, Snapshot(u0 + 5, t0 + 150_000, """["59999.9","1.000"]""", """["60000.2","3.000"]"""), EventSource.Rest)),
-            ActorInput.OfFrame(F(Book, 300_000, Depth(u0 + 11, u0 + 15, u0 + 10, t0 + 250_000, """["60000.0","1.500"]""", """["60000.1","0"]"""))),
-            ActorInput.OfFrame(F(Trades, 310_000, Agg(firstTrade, t0 + 305_000, "60000.0", "0.010"))),
-            ActorInput.OfFrame(F(Trades, 2_500_000, Agg(firstTrade + 1, t0 + 2_400_000, "60000.1", "0.020"))),
-            ActorInput.OfFrame(F(Book, 3_000_000, Depth(u0 + 16, u0 + 20, u0 + 15, t0 + 2_900_000, """["59999.8","4.000"]""", ""))),
+            ActorInput.OfFrame(F(Book, 100_000, Depth(u0 + 1, u0 + 10, u0, x + 50_000, """["60000.0","1.000"]""", """["60000.1","2.000"]"""))),
+            ActorInput.OfFrame(F(Book, 200_000, Snapshot(u0 + 5, x + 150_000, """["59999.9","1.000"]""", """["60000.2","3.000"]"""), EventSource.Rest)),
+            ActorInput.OfFrame(F(Book, 300_000, Depth(u0 + 11, u0 + 15, u0 + 10, x + 250_000, """["60000.0","1.500"]""", """["60000.1","0"]"""))),
+            ActorInput.OfFrame(F(Trades, 310_000, Agg(firstTrade, x + 305_000, "60000.0", "0.010"))),
+            ActorInput.OfFrame(F(Trades, 2_500_000, Agg(firstTrade + 1, x + 2_400_000, "60000.1", "0.020"))),
+            ActorInput.OfFrame(F(Book, 3_000_000, Depth(u0 + 16, u0 + 20, u0 + 15, x + 2_900_000, """["59999.8","4.000"]""", ""))),
         ];
+    }
+
+    private async Task RecordLive(List<ActorInput> live)
+    {
+        await using var store = new MarketStore(_root, Spec.Id);
+        var actor = new InstrumentActor(Spec, LiveFeeds.For(Spec).Select(f => f.Binding), new FakeRequests(), store, new InstrumentActorOptions { BookListeners = store });
+        foreach (var input in live) actor.Process(input, input.TimeUs);
     }
 
     private async Task WriteJournal(params List<ActorInput>[] sessions)
@@ -304,6 +315,64 @@ public sealed class JournalRebuildTests : IDisposable
         actor.Process(ActorInput.OfFrame(late), late.RecvTimeUs);
         await store.DisposeAsync();
         Assert.Equal(["1000", "1001", "2000", "2001", "2002"], SegmentReader.ReadTrades(tradeFile).Select(t => t.TradeId));
+    }
+
+    [Fact]
+    public async Task Старая_сессия_перед_живой_и_часы_биржи_впереди_не_теряются()
+    {
+        // Старая версия: сессия в 01:00 и сессия за 8 с до живой записи (часы биржи на 10 с впереди ПК).
+        var first = Session(Specs.Day + 3_600_000_000, 1000, 100);
+        var liveStart = Specs.Day + 3_700_000_000;
+        var second = Session(liveStart - 8_000_000, 1500, 300, skewUs: 10_000_000);
+        var live = Session(liveStart, 2000, 500);
+        await WriteJournal(first, second, live);
+        await RecordLive(live);
+        var eventsFile = SegmentFormat.FilePath(_root, Spec.Id, Day, SegmentKind.Events, string.Empty);
+        var liveEvents = SegmentReader.Scan(eventsFile).Records;
+
+        var later = DateTime.UtcNow.AddHours(1);
+        var result = await JournalRebuild.RebuildAsync(_root, Spec, JournalRebuild.Plan(_root, Spec.Id, Day.AddDays(1), later), cancel: TestContext.Current.CancellationToken);
+        Assert.Empty(result.Problems);
+        Assert.Equal(2, result.Sessions);
+        Assert.Equal(
+            ["1000", "1001", "1500", "1501", "2000", "2001"],
+            SegmentReader.ReadTrades(SegmentFormat.FilePath(_root, Spec.Id, Day, SegmentKind.Trades, "agg")).Select(t => t.TradeId));
+        var events = SegmentReader.ReadEvents(eventsFile).ToList();
+        Assert.True(events.Count > liveEvents); // отметки старых сессий соединены, хотя время биржи у них позже живых
+        Assert.True(events[0].Meta.RecvTimeUs < liveStart);
+        Assert.Empty(JournalRebuild.Plan(_root, Spec.Id, Day.AddDays(1), later));
+    }
+
+    [Fact]
+    public async Task Испорченные_отметки_откладываются_а_план_строится_по_файлам()
+    {
+        var before = Session(Specs.Day + 3_600_000_000, 1000, 100);
+        var live = Session(Specs.Day + 7_200_000_000, 2000, 500);
+        await WriteJournal(before, live);
+        await RecordLive(live);
+        var tradeFile = SegmentFormat.FilePath(_root, Spec.Id, Day, SegmentKind.Trades, "agg");
+        var blocker = tradeFile + SegmentMerge.MergedSuffix;
+        Directory.CreateDirectory(blocker);
+        var later = DateTime.UtcNow.AddHours(1);
+        Assert.Single((await JournalRebuild.RebuildAsync(_root, Spec, JournalRebuild.Plan(_root, Spec.Id, Day.AddDays(1), later), cancel: TestContext.Current.CancellationToken)).Problems);
+        Directory.Delete(blocker);
+
+        // Отметки испорчены, а от сбоя осталась копия соединения: копия убирается, день находится по файлу сделок.
+        var marks = RebuildMarks.PathOf(_root, Spec.Id);
+        await File.WriteAllTextAsync(marks, "{\"days\": [", TestContext.Current.CancellationToken);
+        var stale = SegmentFormat.FilePath(_root, Spec.Id, Day, SegmentKind.Book, "diff") + SegmentMerge.MergedSuffix;
+        await File.WriteAllTextAsync(stale, "x", TestContext.Current.CancellationToken);
+        var plan = JournalRebuild.Plan(_root, Spec.Id, Day.AddDays(1), later);
+        Assert.True(File.Exists(marks + ".bad"));
+        Assert.False(File.Exists(stale));
+        Assert.NotNull(Assert.Single(plan).BeforeRecvUs);
+
+        var bookFile = SegmentFormat.FilePath(_root, Spec.Id, Day, SegmentKind.Book, "diff");
+        var book = SegmentReader.ReadBook(bookFile).Select(r => (r.GetType().Name, r.Meta)).ToList();
+        var result = await JournalRebuild.RebuildAsync(_root, Spec, plan, cancel: TestContext.Current.CancellationToken);
+        Assert.Empty(result.Problems);
+        Assert.Equal(["1000", "1001", "2000", "2001"], SegmentReader.ReadTrades(tradeFile).Select(t => t.TradeId));
+        Assert.Equal(book, SegmentReader.ReadBook(bookFile).Select(r => (r.GetType().Name, r.Meta)).ToList());
     }
 
     [Fact]

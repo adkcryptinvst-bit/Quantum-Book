@@ -212,8 +212,9 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
             SegmentMerge.Commit(request.Merge);
             request.Done.TrySetResult();
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
+            // Сбой соединения не должен останавливать живую запись: ошибка уходит пересборке.
             request.Done.TrySetException(e);
         }
     }

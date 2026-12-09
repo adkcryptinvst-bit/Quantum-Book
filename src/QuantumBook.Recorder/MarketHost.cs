@@ -159,7 +159,8 @@ public sealed class MarketHost : IAsyncDisposable
             venue.Rebuild = (result.Problems.Count > 0 ? "пересборка из журнала: " : "пересобрано из журнала: ")
                             + $"{days}, записей журнала {result.Records.ToString("N0", CultureInfo.GetCultureInfo("ru-RU"))}, сессий {result.Sessions}"
                             + (result.Problems.Count > 0 ? " · ПРОБЛЕМЫ: " + string.Join("; ", result.Problems) : string.Empty)
-                            + (result.Notes.Count > 0 ? " · " + string.Join("; ", result.Notes) : string.Empty);
+                            + (result.Notes.Count > 0 ? " · " + string.Join("; ", result.Notes) : string.Empty)
+                            + (File.Exists(RebuildMarks.PathOf(_dataRoot, venue.Id) + ".bad") ? " · отметки пересборки были испорчены и отложены (rebuild.json.bad), план построен по файлам дней" : string.Empty);
         }
         catch (OperationCanceledException)
         {

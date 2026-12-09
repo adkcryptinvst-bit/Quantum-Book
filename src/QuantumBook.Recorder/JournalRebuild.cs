@@ -48,6 +48,12 @@ public static class JournalRebuild
     /// </summary>
     private const long ReorderSeqLimit = 100_000;
 
+    /// <summary>
+    /// Запуск записи с хранилищем доходит до первой записи хранилища за секунды (спецификация, соединение); запуск
+    /// раньше границы больше чем на это — старая сессия, а не живая.
+    /// </summary>
+    private const long LiveStartWindowUs = 10 * 60 * 1_000_000L;
+
     /// <summary>Файлы, менявшиеся недавно, не трогаем: живая запись ещё может дописать поздние события прошлого дня.</summary>
     private static readonly TimeSpan QuietPeriod = TimeSpan.FromMinutes(10);
 
@@ -75,23 +81,31 @@ public static class JournalRebuild
             if (marks.TryGetValue(day, out var mark) && mark.Done) continue;
             if (File.GetLastWriteTimeUtc(journal) > utcNow - QuietPeriod) continue;
             var dir = SegmentFormat.DayDirectory(dataRoot, id, day);
-            var segments = Directory.Exists(dir) ? Directory.GetFiles(dir).Where(IsSegment).ToList() : [];
+            var files = Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
+            var segments = files.Where(IsSegment).ToList();
             if (segments.Any(f => File.GetLastWriteTimeUtc(f) > utcNow - QuietPeriod)) continue;
+
+            // Копии от соединения, прерванного сбоем: пересборка этого инструмента сейчас не идёт.
+            foreach (var stale in files.Where(f => f.EndsWith(SegmentMerge.MergedSuffix, StringComparison.Ordinal))) DeleteFileQuietly(stale);
             if (mark is not null)
             {
                 plan.Add(new RebuildDay(day, mark.BeforeRecvUs));
                 continue;
             }
 
-            var liveStart = segments.Select(FirstRecvUs).Min();
-            if (liveStart is null)
+            var starts = segments.Select(FirstRecvUs).ToList();
+            if (starts.All(t => t is null))
             {
                 plan.Add(new RebuildDay(day, null));
                 continue;
             }
 
+            // Файл, начатый позже начала журнала больше чем на минуту, — живая запись без пересобранной части: граница —
+            // самое раннее такое начало. Файлы, уже начатые с начала журнала, соединение пропустит.
             var journalStart = RawJournalReader.Read(journal).Select(r => (long?)r.RecvTimeUs).FirstOrDefault();
-            if (journalStart is { } first && liveStart.Value - first > MinimumPartUs) plan.Add(new RebuildDay(day, liveStart));
+            if (journalStart is not { } first) continue;
+            var late = starts.Where(t => t is { } start && start - first > MinimumPartUs).Min();
+            if (late is { } cut) plan.Add(new RebuildDay(day, cut));
         }
 
         return plan;
@@ -147,7 +161,7 @@ public static class JournalRebuild
         int sessions;
         try
         {
-            var store = new MarketStore(temp, spec.Id, options: new MarketStoreOptions { WaitWhenFull = true, CloseIdleAfter = TimeSpan.FromHours(1) });
+            var store = new MarketStore(temp, spec.Id, options: new MarketStoreOptions { WaitWhenFull = true });
             try
             {
                 (records, sessions) = Replay(dataRoot, spec, ordered, store, notes, progress, cancel);
@@ -210,14 +224,12 @@ public static class JournalRebuild
             if (!contiguous) Finish();
             if (!File.Exists(path)) continue;
             progress?.Report($"пересборка {day:yyyy-MM-dd} из журнала…");
+            var stopAt = before is { } cut ? LiveSessionStart(path, cut, cancel) : long.MaxValue;
             foreach (var record in RawJournalReader.Read(path))
             {
                 cancel.ThrowIfCancellationRequested();
-                if (record.RecvTimeUs >= before) break;
+                if (record.RecvTimeUs >= stopAt) break;
                 var newSession = actor is null || IsNewSession(record.RecvSeq, record.RecvTimeUs, maxSeq, maxRecvUs);
-
-                // Сессия, начатая незадолго до первой записи хранилища, — это сама живая запись: её не повторяем.
-                if (newSession && before is { } cut && record.RecvTimeUs >= cut - MinimumPartUs) break;
                 if (newSession || actor is null)
                 {
                     Finish();
@@ -245,6 +257,33 @@ public static class JournalRebuild
 
         Finish();
         return (records, sessions);
+    }
+
+    /// <summary>
+    /// Начало живой записи в журнале дня перехода: последний запуск записи не позже <paramref name="cut"/> (первой
+    /// записи хранилища), если он был незадолго до неё — его записи уже в хранилище. Иначе (живая запись началась в
+    /// другой день) — сама граница. Всё, что раньше, — старые сессии, их и пересобираем.
+    /// </summary>
+    private static long LiveSessionStart(string journal, long cut, CancellationToken cancel)
+    {
+        long maxSeq = 0, maxRecvUs = 0, last = long.MinValue;
+        foreach (var record in RawJournalReader.Read(journal, toUs: cut))
+        {
+            cancel.ThrowIfCancellationRequested();
+            // Первая запись хранилища сделана из записи журнала той же живой сессии — с тем же временем получения.
+            if (record.RecvTimeUs > cut) break;
+            if (last == long.MinValue || IsNewSession(record.RecvSeq, record.RecvTimeUs, maxSeq, maxRecvUs))
+            {
+                last = record.RecvTimeUs;
+                maxSeq = 0;
+                maxRecvUs = 0;
+            }
+
+            maxSeq = Math.Max(maxSeq, record.RecvSeq);
+            maxRecvUs = Math.Max(maxRecvUs, record.RecvTimeUs);
+        }
+
+        return last != long.MinValue && cut - last <= LiveStartWindowUs ? last : cut;
     }
 
     /// <summary>
@@ -295,6 +334,17 @@ public static class JournalRebuild
         }
     }
 
+    private static void DeleteFileQuietly(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
     private static void DeleteQuietly(string path)
     {
         try
@@ -327,8 +377,8 @@ public static class JournalRebuild
 
 /// <summary>
 /// Отметки пересборки инструмента: <c>data\{биржа}\{рынок}\{символ}\rebuild.json</c>. Пишется атомарно (временный файл
-/// и замена). Испорченный файл читается как пустой: тогда план строится по самим файлам дня, а повторное соединение
-/// всё равно не задваивает записи.
+/// и замена). Испорченный файл откладывается как <c>rebuild.json.bad</c>: план строится по самим файлам дня (файл,
+/// начатый позже журнала, ещё без пересобранной части), а повторное соединение не задваивает записи.
 /// </summary>
 public static class RebuildMarks
 {
@@ -352,9 +402,17 @@ public static class RebuildMarks
                 marks[date] = new RebuildMark(date, before, day.GetProperty("done").GetBoolean());
             }
         }
-        catch (Exception e) when (e is JsonException or IOException or KeyNotFoundException or InvalidOperationException or FormatException or ArgumentNullException)
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or ArgumentNullException)
         {
+            // Испорчен: откладывается рядом (виден в каталоге), план строится по самим файлам дня.
             marks.Clear();
+            try
+            {
+                File.Move(path, path + ".bad", overwrite: true);
+            }
+            catch (Exception move) when (move is IOException or UnauthorizedAccessException)
+            {
+            }
         }
 
         return marks;

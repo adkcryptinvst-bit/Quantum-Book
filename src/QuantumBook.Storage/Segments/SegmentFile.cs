@@ -188,8 +188,9 @@ public static class SegmentMerge
     /// Тяжёлая часть: пишет рядом с файлом дня <c>*.merge</c> = заголовок + блоки источника + целые блоки файла дня на
     /// этот момент. Файл дня не меняется и не блокируется: живая запись может его дописывать.
     /// Пересборка восстанавливает то, что было раньше живой записи, поэтому её блоки идут первыми и книга читается
-    /// по порядку. Если файл дня начинается не позже конца источника, записи источника уже в нём (соединение
-    /// прошло раньше) — возвращает <see langword="null"/>, и повтор после сбоя ничего не задваивает.
+    /// по порядку. Если файл дня начинается с той же записи, что и источник (те же время биржи, время и номер
+    /// получения), источник уже в нём — соединение прошло раньше: возвращает <see langword="null"/>, и повтор после
+    /// сбоя ничего не задваивает. Сравнивается сама запись, а не время: часы биржи и ПК могут расходиться.
     /// </summary>
     public static PreparedMerge? Prepare(string source, string destination, CancellationToken cancel = default)
     {
@@ -201,7 +202,7 @@ public static class SegmentMerge
         {
             to = SegmentReader.Scan(destination);
             if (to.ValidLength == 0 || to.Header != from.Header) throw new InvalidDataException($"{destination}: другой заголовок, соединить нельзя");
-            if (to.FirstTimeUs is { } first && first <= from.LastTimeUs) return null;
+            if (to.Blocks > 0 && FirstMeta(destination, to.Header.Kind) is { } first && first == FirstMeta(source, from.Header.Kind)) return null;
         }
 
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
@@ -259,6 +260,14 @@ public static class SegmentMerge
 
         DeleteQuietly(merge.Source);
     }
+
+    /// <summary>Отметки первой записи файла (у пересобранного и живого файла они не совпадают никогда).</summary>
+    private static EventMeta? FirstMeta(string path, SegmentKind kind) => kind switch
+    {
+        SegmentKind.Trades => SegmentReader.ReadTrades(path).Select(r => (EventMeta?)r.Meta).FirstOrDefault(),
+        SegmentKind.Book => SegmentReader.ReadBook(path).Select(r => (EventMeta?)r.Meta).FirstOrDefault(),
+        _ => SegmentReader.ReadEvents(path).Select(r => (EventMeta?)r.Meta).FirstOrDefault(),
+    };
 
     /// <summary>Байты блоков файла: с конца заголовка (или с <paramref name="from"/>) до <paramref name="validLength"/>.</summary>
     private static void CopyBlocks(string path, long? from, long validLength, FileStream output, CancellationToken cancel)
