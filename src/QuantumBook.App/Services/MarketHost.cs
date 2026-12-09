@@ -44,8 +44,8 @@ internal sealed class MarketVenue(InstrumentId id, RawJournalWriter journal)
 }
 
 /// <summary>
-/// Живой сбор этапа 2Б: Binance и Bybit BTCUSDT perpetual. Работает с момента входа до выхода из приложения
-/// (блокировка экрана сбор не останавливает). Пишет сырой журнал и журнал качества, отдаёт окнам только кадры.
+/// Живой сбор: Binance и Bybit BTCUSDT perpetual. Работает с запуска приложения (ещё до входа, этап 4А) до выхода;
+/// блокировка экрана и закрытие окна в значок у часов сбор не останавливают. Пишет сырой журнал и журнал качества, отдаёт окнам только кадры.
 /// </summary>
 internal sealed class MarketHost : IAsyncDisposable
 {

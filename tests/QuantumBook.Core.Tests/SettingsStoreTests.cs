@@ -16,6 +16,21 @@ public class SettingsStoreTests
     }
 
     [Fact]
+    public void Настройки_до_этапа_4А_читаются_с_записью_в_фоне_и_автозапуском()
+    {
+        using var home = new TempHome();
+        Directory.CreateDirectory(home.Paths.WorkspaceDirectory);
+        var data = Path.Combine(home.Root, "data").Replace("\\", "\\\\", StringComparison.Ordinal);
+        File.WriteAllText(home.Paths.SettingsFile, $$"""{"version":1,"dataPath":"{{data}}","diskBudgetGb":280,"markets":[],"theme":"quantum"}""");
+        var (settings, problem) = new SettingsStore(home.Paths).Load();
+        Assert.Null(problem);
+        Assert.Equal(280, settings.DiskBudgetGb);
+        Assert.True(settings.RunInBackground);
+        Assert.True(settings.KeepAwakeWhileRecording);
+        Assert.True(settings.StartWithWindows);
+    }
+
+    [Fact]
     public void Сохранённые_настройки_читаются()
     {
         using var home = new TempHome();
