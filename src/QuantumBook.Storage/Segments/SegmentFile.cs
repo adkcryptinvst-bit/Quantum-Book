@@ -137,6 +137,66 @@ public static class SegmentReader
     }
 }
 
+/// <summary>Перенос сегментов (пересборка из журнала пишет во временную папку, потом переносит дни).</summary>
+public static class SegmentMerge
+{
+    /// <summary>
+    /// Ставит записи <paramref name="source"/> перед записями <paramref name="destination"/>: если файла назначения нет —
+    /// просто перемещает. Пересборка восстанавливает то, что было записано раньше живой записи этого дня, поэтому её
+    /// блоки идут первыми, и книга читается по порядку. Блоки самостоятельны, заголовки обоих файлов должны совпадать.
+    /// Файл назначения заменяется целиком через временный файл; источник удаляется.
+    /// </summary>
+    public static void PrependTo(string source, string destination)
+    {
+        var from = SegmentReader.Scan(source);
+        if (from.ValidLength == 0) throw new InvalidDataException($"{source}: {from.Problem}");
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
+        if (!File.Exists(destination))
+        {
+            if (from.DamagedTail > 0)
+            {
+                using var cut = new FileStream(source, FileMode.Open, FileAccess.Write, FileShare.None);
+                cut.SetLength(from.ValidLength);
+            }
+
+            File.Move(source, destination);
+            return;
+        }
+
+        var to = SegmentReader.Scan(destination);
+        if (to.ValidLength == 0 || to.Header != from.Header) throw new InvalidDataException($"{destination}: другой заголовок, соединить нельзя");
+        var merged = destination + ".merge";
+        using (var output = new FileStream(merged, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            output.Write(SegmentFormat.FileHeader(from.Header.Kind, from.Header.Instrument, from.Header.Day, from.Header.Variant));
+            CopyBlocks(source, from.ValidLength, output);
+            CopyBlocks(destination, to.ValidLength, output);
+            output.Flush(flushToDisk: true);
+        }
+
+        File.Move(merged, destination, overwrite: true);
+        File.Delete(source);
+    }
+
+    private static void CopyBlocks(string path, long validLength, FileStream output)
+    {
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var start = new byte[Math.Min(validLength, 4096)];
+        input.ReadExactly(start);
+        var headerLength = SegmentFormat.ReadFileHeader(start, out _);
+        input.Position = headerLength;
+        var remaining = validLength - headerLength;
+        var buffer = new byte[1 << 20];
+        while (remaining > 0)
+        {
+            var n = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+            if (n <= 0) throw new EndOfStreamException(path);
+            output.Write(buffer, 0, n);
+            remaining -= n;
+        }
+    }
+}
+
 /// <summary>
 /// Дописывание одного файла сегмента. Открывает файл дня (существующий проверяет и отрезает повреждённый хвост),
 /// копит записи в блок и пишет блок целиком. Не потокобезопасен: работает в потоке записи хранилища.

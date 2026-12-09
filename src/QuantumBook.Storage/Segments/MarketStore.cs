@@ -26,6 +26,12 @@ public sealed record MarketStoreOptions
 
     public int QueueCapacity { get; init; } = 500_000;
 
+    /// <summary>
+    /// Очередь полна: ждать места (пересборка из журнала — ничего не теряем) или считать запись потерянной
+    /// (живая запись — актор не ждёт диска).
+    /// </summary>
+    public bool WaitWhenFull { get; init; }
+
     public int ZstdLevel { get; init; } = 3;
 }
 
@@ -134,6 +140,14 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
     private bool Enqueue(in StoreItem item)
     {
         if (_queue.Writer.TryWrite(item)) return true;
+        if (_options.WaitWhenFull)
+        {
+            while (_queue.Writer.WaitToWriteAsync().AsTask().GetAwaiter().GetResult())
+            {
+                if (_queue.Writer.TryWrite(item)) return true;
+            }
+        }
+
         Interlocked.Increment(ref _lost);
         return false;
     }

@@ -21,6 +21,7 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
 {
     private VenueSession? _session;
     private string? _startup = "загрузка спецификации инструмента…";
+    private string? _rebuild;
 
     public InstrumentId Id { get; } = id;
     public RawJournalWriter Journal { get; } = journal;
@@ -39,6 +40,13 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
     {
         get => Volatile.Read(ref _startup);
         set => Volatile.Write(ref _startup, value);
+    }
+
+    /// <summary>Пересборка прошлых дней из журнала: что идёт или чем кончилась (<see langword="null"/> — нечего).</summary>
+    public string? Rebuild
+    {
+        get => Volatile.Read(ref _rebuild);
+        set => Volatile.Write(ref _rebuild, value);
     }
 
     public string Name => Id.Venue switch
@@ -98,7 +106,47 @@ public sealed class MarketHost : IAsyncDisposable
         foreach (var venue in Venues)
         {
             _starting.Add(Task.Run(() => StartVenueAsync(venue)));
+            _starting.Add(Task.Run(() => RebuildAsync(venue)));
         }
+    }
+
+    /// <summary>
+    /// Через минуту после запуска (живые соединения уже подняты) — пересборка прошлых дней, которых нет в хранилище,
+    /// из сырого журнала (<see cref="JournalRebuild"/>). Идёт в фоне; запись не прерывает.
+    /// </summary>
+    private async Task RebuildAsync(MarketVenue venue)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromMinutes(1), _stop.Token).ConfigureAwait(false);
+            var now = DateTime.UtcNow;
+            var plan = JournalRebuild.Plan(_dataRoot, venue.Id, DateOnly.FromDateTime(now), now);
+            if (plan.Count == 0) return;
+            var spec = venue.Session?.Spec ?? InstrumentLoader.ReadCache(_dataRoot, venue.Id);
+            if (spec is null)
+            {
+                venue.Rebuild = "пересборка из журнала отложена: нет спецификации инструмента";
+                return;
+            }
+
+            var days = string.Join(", ", plan.Select(p => p.Day.ToString("dd.MM", CultureInfo.InvariantCulture) + (p.BeforeRecvUs is null ? string.Empty : " (часть)")));
+            venue.Rebuild = $"пересборка из журнала: {days}…";
+            var result = await Task.Run(() => JournalRebuild.Rebuild(_dataRoot, spec, plan, new InlineProgress(m => venue.Rebuild = m), _stop.Token)).ConfigureAwait(false);
+            venue.Rebuild = $"пересобрано из журнала: {days}, записей журнала {result.Records.ToString("N0", CultureInfo.GetCultureInfo("ru-RU"))}, сессий {result.Sessions}"
+                            + (result.Problems.Count > 0 ? " · ПРОБЛЕМЫ: " + string.Join("; ", result.Problems) : string.Empty);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)
+        {
+            venue.Rebuild = "пересборка из журнала не удалась: " + exception.Message;
+        }
+    }
+
+    private sealed class InlineProgress(Action<string> report) : IProgress<string>
+    {
+        public void Report(string value) => report(value);
     }
 
     private async Task StartVenueAsync(MarketVenue venue)

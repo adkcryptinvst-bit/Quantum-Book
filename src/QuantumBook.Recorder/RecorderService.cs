@@ -244,7 +244,7 @@ public static class SnapshotBuilder
                 s.Latest is { } frame ? Frame(frame) : null);
         }
 
-        return new VenueSnapshot(venue.Name, venue.Id.ToString(), venue.Id.Symbol, venue.Startup, venue.Journal.Status, session, venue.Store.Status);
+        return new VenueSnapshot(venue.Name, venue.Id.ToString(), venue.Id.Symbol, venue.Startup, venue.Journal.Status, session, venue.Store.Status, venue.Rebuild);
     }
 
     private static FrameSnapshot Frame(InstrumentFrame frame) => new(

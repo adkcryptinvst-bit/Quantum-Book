@@ -365,6 +365,8 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
                            + (store.LastError is { } storeError ? $" · ошибка: {storeError}" : string.Empty)
                            + (store.Recovered is { } storeRecovered ? $" · восстановлен: {storeRecovered}" : string.Empty);
         }
+
+        if (venue.Rebuild is { } rebuild) journalText += "\n" + char.ToUpper(rebuild[0], Format.Russian) + rebuild[1..];
         if (venue.Session is not { } session)
         {
             return new VenueRow($"{venue.Name} · {venue.Instrument}", venue.Startup ?? "запуск…", string.Empty, string.Empty, journalText, []);
