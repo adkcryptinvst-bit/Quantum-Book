@@ -26,6 +26,12 @@ public sealed record TradeFeedOptions
     public int MaxOpenGaps { get; init; } = 1024;
 }
 
+/// <summary>Открытый разрыв номеров сделок: что догрузить и с какого времени нет данных.</summary>
+public readonly record struct TradeGap(long Id, long FromSeq, long ToSeq, long FromUs, long ToUs, string Reason);
+
+/// <summary>Интервал после обрыва в потоке без сквозного номера (Bybit): потерю нельзя ни доказать, ни исключить без догрузки.</summary>
+public readonly record struct UncertainInterval(long FromUs, long ToUs, string Reason);
+
 public sealed class TradeFeedCounters
 {
     public long Accepted { get; internal set; }
@@ -37,6 +43,7 @@ public sealed class TradeFeedCounters
     public long MissingSequence { get; internal set; }
     public long SeqRegressions { get; internal set; }
     public long DedupEvicted { get; internal set; }
+    public long Backfilled { get; internal set; }
 }
 
 /// <summary>
@@ -57,6 +64,7 @@ public sealed class TradeFeed
     private long? _disconnectedFromUs;
     private string? _disconnectReason;
     private long _gapIds;
+    private UncertainInterval? _uncertain;
 
     public TradeFeed(StreamKey stream, int specVersion, TradeSequenceMode mode, ICanonicalSink output, TradeFeedOptions? options = null)
     {
@@ -78,6 +86,15 @@ public sealed class TradeFeed
 
     /// <summary>Открытые разрывы номеров: что догрузить (Binance <c>fromId</c>).</summary>
     public IReadOnlyList<(long FromSeq, long ToSeq)> OpenGaps => _gaps.Select(g => (g.FromSeq, g.ToSeq)).ToList();
+
+    /// <summary>Открытые разрывы номеров с их номерами (часть разрыва после частичной догрузки сохраняет номер).</summary>
+    public IReadOnlyList<TradeGap> Gaps => _gaps.Select(g => new TradeGap(g.Id, g.FromSeq, g.ToSeq, g.FromUs, g.ToUs, g.Reason)).ToList();
+
+    /// <summary>
+    /// Поток без сквозного номера: интервал после обрыва ждёт проверки последними сделками REST
+    /// (<see cref="ApplyRecent"/>); <c>null</c> — проверять нечего.
+    /// </summary>
+    public UncertainInterval? Uncertain => _uncertain;
 
     public long? LastSeq => _lastSeq;
 
@@ -180,13 +197,59 @@ public sealed class TradeFeed
         {
             // Без сквозного номера потерю доказать нельзя: интервал остаётся пропуском, пока его не закроет
             // перекрытие догрузки или дневной архив (2Б, DATA_QUALITY.md §3).
-            EmitQuality(t.Meta, StreamState.Gap, from, t.Meta.EventTimeUs, "disconnected, trades may be lost: " + _disconnectReason, false);
+            var reason = "disconnected, trades may be lost: " + _disconnectReason;
+            EmitQuality(t.Meta, StreamState.Gap, from, t.Meta.EventTimeUs, reason, false);
+            _uncertain = new UncertainInterval(from, t.Meta.EventTimeUs, reason);
             _disconnectedFromUs = null;
             _disconnectReason = null;
             flags |= EventFlags.GapBefore;
         }
 
         Accept(t, flags);
+    }
+
+    /// <summary>
+    /// Последние сделки из REST (Bybit <c>recent-trade</c>, до 1 000) после обрыва. Новые принимаются с флагами
+    /// <c>backfill</c> и <c>late</c>, известные — повторы. Интервал после обрыва закрывается как восстановленный,
+    /// только если пачка перекрывает его с обеих сторон: в ней есть уже виденная сделка не позже начала интервала
+    /// и сделка не раньше его конца. Иначе интервал остаётся пропуском (его закроет дневной архив, этап 4).
+    /// </summary>
+    public RecentTradesResult ApplyRecent(IReadOnlyList<TradeEvent> batch, in EventMeta trigger)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        if (Mode != TradeSequenceMode.Unsequenced) throw new InvalidOperationException("последние сделки REST — только для потока без сквозного номера");
+
+        var interval = _uncertain;
+        var ordered = batch
+            .Where(t => t.Instrument == Stream.Instrument)
+            .OrderBy(t => t.Meta.EventTimeUs)
+            .ThenBy(t => t.VenueSeq ?? 0)
+            .ThenBy(t => t.TradeId, StringComparer.Ordinal)
+            .ToList();
+
+        var overlapBefore = false;
+        var restored = 0;
+        foreach (var t in ordered)
+        {
+            var key = KeyOf(t.TradeId);
+            if (interval is { } i && t.Meta.EventTimeUs <= i.FromUs && _seen.Contains(key)) overlapBefore = true;
+            var accepted = Counters.Accepted;
+            HandleUnsequenced(t with { Meta = t.Meta.WithFlags(EventFlags.Backfill) });
+            if (Counters.Accepted > accepted) restored++;
+        }
+
+        if (interval is not { } gap) return new RecentTradesResult(false, false, restored);
+
+        _uncertain = null;
+        var coverAfter = ordered.Count > 0 && ordered[^1].Meta.EventTimeUs >= gap.ToUs;
+        if (overlapBefore && coverAfter)
+        {
+            EmitQuality(trigger, StreamState.Gap, gap.FromUs, gap.ToUs, string.Create(System.Globalization.CultureInfo.InvariantCulture, $"recovered by REST overlap, {restored} trades restored"), true);
+            return new RecentTradesResult(true, true, restored);
+        }
+
+        EmitQuality(trigger, StreamState.Gap, gap.FromUs, gap.ToUs, overlapBefore ? "REST does not reach the reconnect" : "REST does not reach back to the disconnect, daily archive needed", false);
+        return new RecentTradesResult(true, false, restored);
     }
 
     private void Evict(long nowEventUs)
@@ -212,6 +275,7 @@ public sealed class TradeFeed
         _maxEventTimeUs = Math.Max(_maxEventTimeUs, t.Meta.EventTimeUs);
         if ((add & EventFlags.Late) == 0) _lastEventTimeUs = t.Meta.EventTimeUs;
         Counters.Accepted++;
+        if ((t.Meta.Flags & EventFlags.Backfill) != 0) Counters.Backfilled++;
         _output.Publish(add == EventFlags.None ? t : t with { Meta = t.Meta.WithFlags(add) });
     }
 
@@ -280,3 +344,6 @@ public sealed class TradeFeed
 
     private readonly record struct SeqGap(long Id, long FromSeq, long ToSeq, long FromUs, long ToUs, string Reason);
 }
+
+/// <summary>Итог применения последних сделок REST: был ли интервал, закрыт ли он, сколько сделок восстановлено.</summary>
+public readonly record struct RecentTradesResult(bool HadInterval, bool Recovered, int Restored);
