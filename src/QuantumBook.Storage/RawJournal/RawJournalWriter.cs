@@ -10,8 +10,8 @@ namespace QuantumBook.Storage.RawJournal;
 
 public sealed record RawJournalOptions
 {
-    /// <summary>Сколько дней хранить (решение Q4 по умолчанию — 7).</summary>
-    public int KeepDays { get; init; } = 7;
+    /// <summary>Сколько дней хранить: 30 с этапа 4.0 (Q4) — из журнала этап 4А пересоберёт всё, записанное до хранилища.</summary>
+    public int KeepDays { get; init; } = 30;
 
     public int BlockRecords { get; init; } = 65_536;
 
@@ -334,7 +334,7 @@ public sealed class RawJournalWriter : IRawFrameSink, IAsyncDisposable
     }
 }
 
-/// <summary>Срок хранения сырого журнала (решение Q4: 7 дней по умолчанию).</summary>
+/// <summary>Срок хранения сырого журнала (Q4: 30 дней по умолчанию с этапа 4.0).</summary>
 public static class RawJournalRetention
 {
     /// <summary>

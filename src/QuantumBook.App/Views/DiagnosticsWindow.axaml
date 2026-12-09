@@ -19,6 +19,21 @@
                 ToolTip.Tip="Сверка наших сделок за вчерашний день UTC с дневным архивом биржи; отчёт — в logs\reports"
                 Command="{Binding CheckCompletenessCommand}" />
       </Grid>
+      <Border Classes="card" Padding="10,8">
+        <Grid ColumnDefinitions="*,Auto,Auto">
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <SelectableTextBlock Text="{Binding VersionLine}" TextWrapping="Wrap" />
+            <SelectableTextBlock Classes="muted" Text="{Binding UpdateLine}" TextWrapping="Wrap" />
+          </StackPanel>
+          <Button Grid.Column="1" Classes="qb secondary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Проверить обновления"
+                  ToolTip.Tip="Новая сборка скачивается в C:\Quantum Book\app\versions; работающая копия продолжает запись"
+                  Command="{Binding CheckUpdatesCommand}" />
+          <Button Grid.Column="2" Classes="qb primary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Перезапустить на новую версию"
+                  IsVisible="{Binding HasPending}"
+                  ToolTip.Tip="Несколько секунд записи пропадут; сделки догрузятся, пропуск будет виден в журнале качества"
+                  Command="{Binding RestartCommand}" />
+        </Grid>
+      </Border>
       <TextBlock Classes="muted" TextWrapping="Wrap"
                  Text="Время — UTC. Задержка — от публикации биржей до получения на ПК (p50 / p99, мс). Пропуск — это данные, а не тишина: он виден здесь и в журнале качества." />
       <Border Classes="card" IsVisible="{Binding HasAction}" Padding="10,8">

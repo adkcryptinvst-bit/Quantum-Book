@@ -30,6 +30,7 @@ internal sealed class AppFlow
     private Window? _current;
     private MainWindow? _main;
     private MarketHost? _market;
+    private readonly UpdateService _updates;
     private DiagnosticsWindow? _diagnostics;
     private AutoLockTimer? _autoLock;
     private DispatcherTimer? _autoLockCheck;
@@ -40,9 +41,11 @@ internal sealed class AppFlow
     public AppFlow(IClassicDesktopStyleApplicationLifetime desktop)
     {
         _desktop = desktop;
+        _updates = new UpdateService(_paths);
         _desktop.Exit += (_, _) =>
         {
             if (_market is { } market) StopMarket(market);
+            _updates.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(3));
         };
         _profiles = new ProfileStore(_paths);
         _settingsStore = new SettingsStore(_paths);
@@ -52,6 +55,7 @@ internal sealed class AppFlow
 
     public void Start()
     {
+        _updates.Start();
         _settings = _settingsStore.Load().Settings;
         var loaded = _profiles.Load();
         switch (loaded.Status)
@@ -161,7 +165,7 @@ internal sealed class AppFlow
         _market = new MarketHost(_settings.DataPath, _paths.LogsDirectory);
         _market.Start();
         var market = _market;
-        var mainModel = new MainViewModel(_auth.Profile, _settings, market, () => Lock("manual"), ChangePassword, OpenDiagnostics);
+        var mainModel = new MainViewModel(_auth.Profile, _settings, market, _updates, () => Lock("manual"), ChangePassword, OpenDiagnostics, RestartToNewVersion);
         _main = new MainWindow { DataContext = mainModel };
         _main.Closed += (_, _) =>
         {
@@ -212,7 +216,7 @@ internal sealed class AppFlow
             return;
         }
 
-        var model = new DiagnosticsViewModel(_market);
+        var model = new DiagnosticsViewModel(_market, _updates, RestartToNewVersion);
         var window = new DiagnosticsWindow { DataContext = model };
         window.Closed += (_, _) =>
         {
@@ -223,6 +227,27 @@ internal sealed class AppFlow
         _diagnostics = window;
         model.Start();
         window.Show(_main);
+    }
+
+    /// <summary>
+    /// Перезапуск на установленную новую версию: она стартует и ждёт выхода этой копии; эта закрывается как при
+    /// закрытии окна (журнал дописывается на диск). Пропуск записи — несколько секунд, он виден в журнале качества.
+    /// </summary>
+    private void RestartToNewVersion()
+    {
+        if (_locked || !_updates.LaunchPending())
+        {
+            return;
+        }
+
+        if (_main is { } main)
+        {
+            main.Close();
+        }
+        else
+        {
+            _desktop.Shutdown();
+        }
     }
 
     private void Lock(string reason)

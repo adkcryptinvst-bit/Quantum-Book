@@ -171,19 +171,45 @@ internal sealed record VenueRow(string Title, string Connection, string Clock, s
 internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
 {
     private readonly MarketHost _host;
+    private readonly UpdateService _updates;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private IReadOnlyList<VenueRow> _venues = [];
     private string _action = string.Empty;
     private string _quality = string.Empty;
+    private string _updateLine = string.Empty;
+    private bool _hasPending;
     private bool _busy;
 
-    public DiagnosticsViewModel(MarketHost host)
+    public DiagnosticsViewModel(MarketHost host, UpdateService updates, Action restart)
     {
         _host = host;
+        _updates = updates;
         _timer.Tick += (_, _) => Refresh();
         SaveFixturesCommand = new AsyncRelayCommand(SaveFixturesAsync, () => !IsBusy);
         CheckCompletenessCommand = new AsyncRelayCommand(CheckCompletenessAsync, () => !IsBusy);
+        CheckUpdatesCommand = new AsyncRelayCommand(_updates.CheckNowAsync, () => !_updates.Current.IsDeveloper);
+        RestartCommand = new RelayCommand(restart);
+        VersionLine = $"Версия: {_updates.Current.Describe()} · папка: {AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)}";
     }
+
+    public string VersionLine { get; }
+
+    /// <summary>Канал, последняя проверка и её итог.</summary>
+    public string UpdateLine
+    {
+        get => _updateLine;
+        private set => SetProperty(ref _updateLine, value);
+    }
+
+    public bool HasPending
+    {
+        get => _hasPending;
+        private set => SetProperty(ref _hasPending, value);
+    }
+
+    public AsyncRelayCommand CheckUpdatesCommand { get; }
+
+    public RelayCommand RestartCommand { get; }
 
     public IReadOnlyList<VenueRow> Venues
     {
@@ -235,6 +261,11 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
     {
         var now = _host.NowUs;
         Venues = [.. _host.Venues.Select(v => Build(v, now))];
+        var state = _updates.State;
+        UpdateLine = $"Обновления: {QuantumBook.Core.Updates.UpdateChannel.Describe(state.Channel)}"
+                     + (state.LastCheck is { } checkedAt ? $" · проверено {checkedAt.ToLocalTime():dd.MM HH:mm}" : string.Empty)
+                     + $" · {_updates.Status}";
+        HasPending = _updates.PendingVersion is not null;
         QualityText = $"Журнал качества: {_host.LogsDirectory}{Path.DirectorySeparatorChar}quality-*.jsonl · записано {MarketText.Number(_host.Quality.Written)}"
                       + (_host.Quality.Lost > 0 ? $" · потеряно {MarketText.Number(_host.Quality.Lost)}" : string.Empty);
     }
