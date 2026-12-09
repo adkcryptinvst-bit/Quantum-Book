@@ -8,6 +8,7 @@ using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Instruments;
 using QuantumBook.MarketData.Pipeline;
 using QuantumBook.MarketData.Serialization;
+using QuantumBook.Storage.Catalog;
 using QuantumBook.Storage.Fixtures;
 using QuantumBook.Storage.RawJournal;
 using QuantumBook.Storage.Segments;
@@ -79,6 +80,9 @@ public sealed class MarketHost : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly List<Task> _starting = [];
     private readonly string _userAgent;
+    private readonly SemaphoreSlim _catalogGate = new(1, 1);
+    private MarketCatalog? _catalog;
+    private StorageSnapshot _storage = new(null, "каталог хранилища: первая проверка через 2 минуты после запуска записи", false, null);
 
     /// <param name="version">Версия программы для заголовка User-Agent запросов к биржам (например <c>0.4.12</c>).</param>
     public MarketHost(string dataRoot, string logsDirectory, string version)
@@ -101,12 +105,102 @@ public sealed class MarketHost : IAsyncDisposable
 
     public long NowUs => _clock.NowUs();
 
+    /// <summary>Каталог хранилища для окна: итог последней проверки и что идёт сейчас.</summary>
+    public StorageSnapshot Storage => Volatile.Read(ref _storage);
+
+    /// <summary>Обычная проверка каталога: через 2 минуты после запуска, потом раз в 10 минут (план 4А.6).</summary>
+    public static readonly TimeSpan CatalogFirstCheck = TimeSpan.FromMinutes(2);
+
+    public static readonly TimeSpan CatalogInterval = TimeSpan.FromMinutes(10);
+
     public void Start()
     {
         foreach (var venue in Venues)
         {
             _starting.Add(Task.Run(() => StartVenueAsync(venue)));
             _starting.Add(Task.Run(() => RebuildAsync(venue)));
+        }
+
+        _starting.Add(Task.Run(CatalogAsync));
+    }
+
+    /// <summary>
+    /// Каталог <c>data\market.db</c> (<see cref="MarketCatalog"/>): обычная проверка читает только новое; запись не
+    /// прерывает и рыночные файлы не меняет. Сбой — видимая строка в «Диагностике», а не упавшая задача.
+    /// </summary>
+    private async Task CatalogAsync()
+    {
+        var wait = CatalogFirstCheck;
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(wait, _stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                await RefreshCatalogAsync(full: false, progress: null, _stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // Уже показано в строке каталога (RefreshCatalogAsync); следующая проверка — по расписанию.
+            }
+
+            wait = CatalogInterval;
+        }
+    }
+
+    /// <summary>
+    /// Проверка каталога: обычная или полная («Проверить хранилище»: CRC всех блоков, SHA-256 всех закрытых дней).
+    /// Проверки идут по одной. Перед проверкой каталог запоминает спецификации работающих сессий (все версии).
+    /// </summary>
+    public async Task<CatalogRefresh> RefreshCatalogAsync(bool full, IProgress<string>? progress, CancellationToken cancel)
+    {
+        await _catalogGate.WaitAsync(cancel).ConfigureAwait(false);
+        var previous = Storage;
+        try
+        {
+            Volatile.Write(ref _storage, previous with { Running = true, Status = full ? "полная проверка хранилища…" : "проверка каталога…" });
+            var report = new InlineProgress(message =>
+            {
+                Volatile.Write(ref _storage, Storage with { Status = message });
+                progress?.Report(message);
+            });
+            var result = await Task.Run(() =>
+            {
+                _catalog ??= MarketCatalog.Open(_dataRoot);
+                foreach (var venue in Venues)
+                {
+                    if (venue.Session is { } session) _catalog.RecordSpec(session.Spec);
+                }
+
+                return _catalog.Refresh(full, report, cancel);
+            }, cancel).ConfigureAwait(false);
+            Volatile.Write(ref _storage, new StorageSnapshot(result.Summary, StorageText.Result(result), false, _catalog?.Recovered));
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            Volatile.Write(ref _storage, previous with { Running = false });
+            throw;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            Volatile.Write(ref _storage, previous with { Running = false, Status = (full ? "полная проверка хранилища не удалась: " : "проверка каталога не удалась: ") + exception.Message });
+            throw;
+        }
+        finally
+        {
+            _catalogGate.Release();
         }
     }
 
@@ -286,6 +380,9 @@ public sealed class MarketHost : IAsyncDisposable
         }
 
         await _quality.DisposeAsync().ConfigureAwait(false);
+        await _catalogGate.WaitAsync().ConfigureAwait(false); // полная проверка из «Диагностики» видит отмену и выходит
+        _catalog?.Dispose();
+        _catalogGate.Dispose();
         _rest.Dispose();
         _stop.Dispose();
     }

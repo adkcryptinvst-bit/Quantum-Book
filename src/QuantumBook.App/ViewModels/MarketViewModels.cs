@@ -8,6 +8,7 @@ using QuantumBook.MarketData.Instruments;
 using QuantumBook.MarketData.Numerics;
 using QuantumBook.MarketData.Pipeline;
 using QuantumBook.Recorder;
+using QuantumBook.Storage.Catalog;
 
 namespace QuantumBook.App.ViewModels;
 
@@ -191,6 +192,7 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
     private string _updateLine = string.Empty;
     private string _recorderLine = string.Empty;
     private string _recorderDetails = string.Empty;
+    private string _storage = string.Empty;
     private bool _recorderOk;
     private bool _recorderOutdated;
     private bool _hasPending;
@@ -205,6 +207,7 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
         CheckCompletenessCommand = new AsyncRelayCommand(
             () => CommandAsync(new RecorderRequest { Op = RecorderOp.CheckCompleteness, Day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) }),
             () => !IsBusy);
+        CheckStorageCommand = new AsyncRelayCommand(() => CommandAsync(new RecorderRequest { Op = RecorderOp.CheckStorage }), () => !IsBusy && RecorderOk);
         CheckUpdatesCommand = new AsyncRelayCommand(_updates.CheckNowAsync, () => !_updates.Current.IsDeveloper);
         RestartCommand = new RelayCommand(restart);
         StartRecorderCommand = new RelayCommand(StartRecorder);
@@ -243,7 +246,10 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
     public bool RecorderOk
     {
         get => _recorderOk;
-        private set => SetProperty(ref _recorderOk, value);
+        private set
+        {
+            if (SetProperty(ref _recorderOk, value)) CheckStorageCommand.NotifyCanExecuteChanged();
+        }
     }
 
     /// <summary>Окно новее записи: «Обновить запись» перезапустит её на версии окна.</summary>
@@ -293,9 +299,19 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
             {
                 SaveFixturesCommand.NotifyCanExecuteChanged();
                 CheckCompletenessCommand.NotifyCanExecuteChanged();
+                CheckStorageCommand.NotifyCanExecuteChanged();
             }
         }
     }
+
+    /// <summary>Каталог хранилища: объём, дни, проблемы, когда проверено (из <c>market.db</c> процесса записи).</summary>
+    public string StorageText
+    {
+        get => _storage;
+        private set => SetProperty(ref _storage, value);
+    }
+
+    public AsyncRelayCommand CheckStorageCommand { get; }
 
     public AsyncRelayCommand SaveFixturesCommand { get; }
 
@@ -345,9 +361,26 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
         }
 
         ActionText = string.Join("\n", new[] { snapshot.Job, _localAction }.Where(t => !string.IsNullOrEmpty(t)));
+        StorageText = StorageLine(snapshot.Storage);
         Venues = [.. snapshot.Venues.Select(v => Build(v, snapshot.NowUs))];
         QualityText = $"Журнал качества: {snapshot.LogsDirectory}{Path.DirectorySeparatorChar}quality-*.jsonl · записано {MarketText.Number(snapshot.QualityWritten)}"
                       + (snapshot.QualityLost > 0 ? $" · потеряно {MarketText.Number(snapshot.QualityLost)}" : string.Empty);
+    }
+
+    private static string StorageLine(StorageSnapshot? storage)
+    {
+        if (storage is null) return "Каталог хранилища: запись старой версии, его нет — «Обновить запись»";
+        if (storage.Summary is not { } s) return "Каталог хранилища: " + (storage.Status ?? "ещё не проверен");
+        var days = s.FirstDay is { } first && s.LastDay is { } last ? $"дней {MarketText.Number(s.Days)} ({first:dd.MM}–{last:dd.MM})" : "дней с данными пока нет";
+        var categories = string.Join(" · ", s.Usage.Where(u => u.Bytes > 0).OrderByDescending(u => u.Bytes).Select(u => $"{CatalogCategory.Describe(u.Category)} {Format.Gigabytes(u.Bytes)} ГБ"));
+        return $"Хранилище: {Format.Gigabytes(s.TotalBytes)} ГБ · файлов рынка {MarketText.Number(s.Files)}, {days}"
+               + (s.Problems > 0 ? $" · ПРОБЛЕМ {MarketText.Number(s.Problems)}" : " · проблем нет")
+               + $" · пропусков {MarketText.Number(s.Gaps)}"
+               + (s.RefreshedUtc is { } refreshed ? $" · проверено {refreshed.ToLocalTime():dd.MM HH:mm}" : string.Empty)
+               + (s.FullCheckUtc is { } fullCheck ? $", полностью {fullCheck.ToLocalTime():dd.MM HH:mm}" : ", полной проверки ещё не было")
+               + (categories.Length > 0 ? "\n" + categories : string.Empty)
+               + (storage.Status is { } status ? "\n" + char.ToUpper(status[0], Format.Russian) + status[1..] : string.Empty)
+               + (storage.Recovered is { } recovered ? "\nКаталог: " + recovered : string.Empty);
     }
 
     private static VenueRow Build(VenueSnapshot venue, long nowUs)

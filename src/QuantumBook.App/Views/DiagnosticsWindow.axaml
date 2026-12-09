@@ -53,6 +53,14 @@
                   Command="{Binding UpdateRecorderCommand}" />
         </Grid>
       </Border>
+      <Border Classes="card" Padding="10,8">
+        <Grid ColumnDefinitions="*,Auto">
+          <SelectableTextBlock VerticalAlignment="Center" Text="{Binding StorageText}" TextWrapping="Wrap" />
+          <Button Grid.Column="1" Classes="qb secondary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Проверить хранилище"
+                  ToolTip.Tip="Полная проверка в фоне: целость всех блоков и SHA-256 закрытых дней; запись не прерывается. Обычная проверка идёт сама раз в 10 минут"
+                  Command="{Binding CheckStorageCommand}" />
+        </Grid>
+      </Border>
       <TextBlock Classes="muted" TextWrapping="Wrap"
                  Text="Время — UTC. Задержка — от публикации биржей до получения на ПК (p50 / p99, мс). Пропуск — это данные, а не тишина: он виден здесь и в журнале качества." />
       <Border Classes="card" IsVisible="{Binding HasAction}" Padding="10,8">

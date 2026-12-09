@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using QuantumBook.Exchanges.Live;
 using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Pipeline;
+using QuantumBook.Storage.Catalog;
 using QuantumBook.Storage.RawJournal;
 using QuantumBook.Storage.Segments;
 
@@ -101,6 +102,9 @@ public enum RecorderOp
 
     /// <summary>Остановить запись.</summary>
     Stop,
+
+    /// <summary>«Проверить хранилище»: полная проверка каталога <c>market.db</c> (CRC всех блоков, SHA-256 закрытых дней).</summary>
+    CheckStorage,
 }
 
 public sealed record RecorderRequest
@@ -155,7 +159,16 @@ public sealed record RecorderSnapshot
 
     public bool JobRunning { get; init; }
     public required IReadOnlyList<VenueSnapshot> Venues { get; init; }
+
+    /// <summary>Каталог хранилища (<c>market.db</c>); у записи старше 4А.6 — <see langword="null"/>.</summary>
+    public StorageSnapshot? Storage { get; init; }
 }
+
+/// <summary>
+/// Каталог хранилища для окна: итог последней проверки (<paramref name="Summary"/>, <see langword="null"/> — проверки ещё
+/// не было), что идёт или чем кончилось (<paramref name="Status"/>), что пришлось исправить в самом каталоге.
+/// </summary>
+public sealed record StorageSnapshot(CatalogSummary? Summary, string? Status, bool Running, string? Recovered);
 
 public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null, string? Rebuild = null);
 

@@ -19,12 +19,15 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     private string _disk = string.Empty;
     private readonly string _version = Format.Version;
     private readonly UpdateService _updates;
+    private readonly RecorderLink _recorder;
     private string _update = string.Empty;
+    private DateTime _measuredAt = DateTime.MinValue;
 
     public MainViewModel(OwnerProfile profile, AppSettings settings, RecorderLink recorder, UpdateService updates, Action lockNow, Action changePassword, Action openDiagnostics, Action restart)
     {
         _settings = settings;
         _updates = updates;
+        _recorder = recorder;
         RestartCommand = new RelayCommand(restart);
         Tapes = [.. MarketHost.Instruments.Select(id => new TapeViewModel(recorder, id.ToString(), $"{VenueName(id.Venue)} · {id.Symbol} perp"))];
         DiagnosticsCommand = new RelayCommand(openDiagnostics);
@@ -92,8 +95,19 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         UpdateText = _updates.PendingVersion is { } version ? $"Новая версия {version} готова — перезапустить" : string.Empty;
         using var process = Process.GetCurrentProcess();
         MemoryText = $"Память: {process.WorkingSet64 / 1024 / 1024} МБ";
-        var disk = await DiskUsage.MeasureAsync(_settings.DataPath);
-        DiskText = $"Данные: {Format.Gigabytes(disk.UsedBytes)} из {_settings.DiskBudgetGb} ГБ";
+        // Объём данных — из каталога хранилища процесса записи (TD2: без обхода 300 ГБ каждые 2 с). Пока каталога нет
+        // (запись старой версии или первая проверка ещё не прошла), — обход папки, но не чаще раза в минуту.
+        if (_recorder.Latest?.Storage?.Summary is { } summary)
+        {
+            DiskText = $"Данные: {Format.Gigabytes(summary.TotalBytes)} из {_settings.DiskBudgetGb} ГБ"
+                       + (summary.Problems > 0 ? $" · проблем в хранилище: {summary.Problems}" : string.Empty);
+        }
+        else if (DateTime.UtcNow - _measuredAt >= TimeSpan.FromMinutes(1))
+        {
+            _measuredAt = DateTime.UtcNow;
+            var disk = await DiskUsage.MeasureAsync(_settings.DataPath);
+            DiskText = $"Данные: {Format.Gigabytes(disk.UsedBytes)} из {_settings.DiskBudgetGb} ГБ";
+        }
     }
 
     public void Dispose()
