@@ -16,13 +16,10 @@ public sealed record AppSettings
     public IReadOnlyList<string> Markets { get; init; } = ["Bybit:BTCUSDT-PERP", "Binance:BTCUSDT-PERP"];
     public string Theme { get; init; } = "quantum";
 
-    /// <summary>Закрытие окна сворачивает приложение в значок у часов, запись рынка идёт дальше (этап 4А).</summary>
-    public bool RunInBackground { get; init; } = true;
-
-    /// <summary>Пока идёт запись, Windows не уходит в сон сама (экран гаснуть может).</summary>
+    /// <summary>Пока идёт запись, Windows не уходит в сон сама (экран гаснуть может). Меняет процесс записи (ADR-0014).</summary>
     public bool KeepAwakeWhileRecording { get; init; } = true;
 
-    /// <summary>Запуск вместе с Windows: запись продолжается после перезагрузки без участия владельца (Q16).</summary>
+    /// <summary>Запись запускается вместе с Windows и продолжается после перезагрузки без участия владельца (Q16).</summary>
     public bool StartWithWindows { get; init; } = true;
 
     public static AppSettings Default(QuantumPaths paths) => new() { DataPath = paths.DefaultDataDirectory };

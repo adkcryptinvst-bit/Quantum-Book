@@ -25,6 +25,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "QuantumBook.Bench", "tools\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "QuantumBook.Storage", "src\QuantumBook.Storage\QuantumBook.Storage.csproj", "{1898C7F4-9BB8-483C-8B76-9E1BA0127767}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "QuantumBook.Recorder", "src\QuantumBook.Recorder\QuantumBook.Recorder.csproj", "{49486A51-55B3-47FE-9C6C-EB09C47749BF}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -131,6 +133,18 @@ Global
 		{1898C7F4-9BB8-483C-8B76-9E1BA0127767}.Release|x64.Build.0 = Release|Any CPU
 		{1898C7F4-9BB8-483C-8B76-9E1BA0127767}.Release|x86.ActiveCfg = Release|Any CPU
 		{1898C7F4-9BB8-483C-8B76-9E1BA0127767}.Release|x86.Build.0 = Release|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Debug|x64.Build.0 = Debug|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Debug|x86.Build.0 = Debug|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Release|Any CPU.Build.0 = Release|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Release|x64.ActiveCfg = Release|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Release|x64.Build.0 = Release|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Release|x86.ActiveCfg = Release|Any CPU
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -144,5 +158,6 @@ Global
 		{63BA194E-9FA6-483B-A2DA-919F5290BC5D} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{36C8FA95-256D-454F-906A-C76A5F083CF8} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 		{1898C7F4-9BB8-483C-8B76-9E1BA0127767} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{49486A51-55B3-47FE-9C6C-EB09C47749BF} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

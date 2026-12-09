@@ -25,7 +25,6 @@ public class SettingsStoreTests
         var (settings, problem) = new SettingsStore(home.Paths).Load();
         Assert.Null(problem);
         Assert.Equal(280, settings.DiskBudgetGb);
-        Assert.True(settings.RunInBackground);
         Assert.True(settings.KeepAwakeWhileRecording);
         Assert.True(settings.StartWithWindows);
     }

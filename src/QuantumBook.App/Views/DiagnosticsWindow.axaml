@@ -1,4 +1,4 @@
-<!-- Окно «Диагностика» этапа 2Б (DATA_QUALITY.md §5): состояние потоков Binance и Bybit, связь, часы, журнал. -->
+<!-- Окно «Диагностика» (DATA_QUALITY.md §5): процесс записи (ADR-0014), состояние потоков Binance и Bybit, связь, часы, журнал. -->
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:QuantumBook.App.ViewModels"
@@ -28,10 +28,29 @@
           <Button Grid.Column="1" Classes="qb secondary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Проверить обновления"
                   ToolTip.Tip="Новая сборка скачивается в C:\Quantum Book\app\versions; работающая копия продолжает запись"
                   Command="{Binding CheckUpdatesCommand}" />
-          <Button Grid.Column="2" Classes="qb primary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Перезапустить на новую версию"
+          <Button Grid.Column="2" Classes="qb primary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Перезапустить окно на новую версию"
                   IsVisible="{Binding HasPending}"
-                  ToolTip.Tip="Несколько секунд записи пропадут; сделки догрузятся, пропуск будет виден в журнале качества"
+                  ToolTip.Tip="Перезапускается только окно; запись рынка идёт дальше без перерыва"
                   Command="{Binding RestartCommand}" />
+        </Grid>
+      </Border>
+      <Border Classes="card" Padding="10,8">
+        <Grid ColumnDefinitions="*,Auto,Auto">
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Ellipse Classes="dot" Classes.ok="{Binding RecorderOk}" Classes.failed="{Binding !RecorderOk}" VerticalAlignment="Center" />
+              <SelectableTextBlock Text="{Binding RecorderLine}" TextWrapping="Wrap" />
+            </StackPanel>
+            <SelectableTextBlock Classes="muted" Text="{Binding RecorderDetails}" TextWrapping="Wrap" />
+          </StackPanel>
+          <Button Grid.Column="1" Classes="qb secondary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Запустить запись"
+                  IsVisible="{Binding !RecorderOk}"
+                  ToolTip.Tip="Запустить процесс записи рынка (значок у часов)"
+                  Command="{Binding StartRecorderCommand}" />
+          <Button Grid.Column="2" Classes="qb primary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Обновить запись"
+                  IsVisible="{Binding RecorderOutdated}"
+                  ToolTip.Tip="Запись перезапустится на версии этого окна: перерыв 10–20 секунд, он будет виден в журнале качества"
+                  Command="{Binding UpdateRecorderCommand}" />
         </Grid>
       </Border>
       <TextBlock Classes="muted" TextWrapping="Wrap"

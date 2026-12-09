@@ -1,0 +1,279 @@
+using System.Globalization;
+using QuantumBook.MarketData.Events;
+using QuantumBook.MarketData.Pipeline;
+
+namespace QuantumBook.Recorder;
+
+/// <summary>Кто пишет: версия программы записи, её exe и процесс, время запуска.</summary>
+public sealed record RecorderIdentity(string Version, int Run, string Exe, int ProcessId, long StartedUs);
+
+/// <summary>Обработчик запросов окна (реализация — <see cref="RecorderService"/>; в тестах — заглушка).</summary>
+public interface IRecorderHandler
+{
+    RecorderResponse Handle(RecorderRequest request);
+}
+
+/// <summary>
+/// Ответы записи окну: снимок состояния, «Сохранить эталон», «Проверить полноту», «Обновить запись», «Остановить».
+/// Долгие задачи идут в фоне по одной; их ход и итог видны в снимке (<see cref="RecorderSnapshot.Job"/>).
+/// </summary>
+public sealed class RecorderService : IRecorderHandler, IDisposable
+{
+    private readonly MarketHost _host;
+    private readonly RecorderIdentity _identity;
+    private readonly string _appDirectory;
+    private readonly Func<(bool KeepAwake, bool StartWithWindows)> _settings;
+    private readonly Action<string> _restart;
+    private readonly Action _stop;
+    private readonly object _jobLock = new();
+    private readonly CancellationTokenSource _cancel = new();
+    private string? _job;
+    private bool _jobRunning;
+
+    /// <param name="restart">Запускает новую версию в роли записи (она ждёт выхода этой) и завершает эту.</param>
+    /// <param name="stop">Останавливает запись и завершает процесс.</param>
+    public RecorderService(MarketHost host, RecorderIdentity identity, string appDirectory, Func<(bool KeepAwake, bool StartWithWindows)> settings, Action<string> restart, Action stop)
+    {
+        _host = host;
+        _identity = identity;
+        _appDirectory = Path.GetFullPath(appDirectory);
+        _settings = settings;
+        _restart = restart;
+        _stop = stop;
+    }
+
+    public RecorderResponse Handle(RecorderRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return request.Op switch
+        {
+            RecorderOp.Snapshot => new RecorderResponse { Ok = true, Snapshot = Snapshot() },
+            RecorderOp.SaveFixtures => StartJob("Сохраняю эталоны за последние 30 секунд…", SaveFixturesAsync),
+            RecorderOp.CheckCompleteness => CheckCompleteness(request.Day),
+            RecorderOp.Restart => Restart(request.Exe),
+            RecorderOp.Stop => Stop(),
+            _ => RecorderResponse.Fail($"неизвестный запрос {request.Op}"),
+        };
+    }
+
+    public RecorderSnapshot Snapshot()
+    {
+        var (keepAwake, startWithWindows) = _settings();
+        string? job;
+        bool running;
+        lock (_jobLock)
+        {
+            job = _job;
+            running = _jobRunning;
+        }
+
+        return SnapshotBuilder.Build(_host, _identity, keepAwake, startWithWindows, job, running);
+    }
+
+    /// <summary>Можно ли запустить этот файл как новую версию записи: только <c>QuantumBook.exe</c> внутри папки <c>app</c>.</summary>
+    public static string? ValidateExe(string? exe, string appDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(exe) || !Path.IsPathFullyQualified(exe)) return "нужен полный путь к QuantumBook.exe";
+        var full = Path.GetFullPath(exe);
+        var app = Path.GetFullPath(appDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(app, StringComparison.OrdinalIgnoreCase)) return "новая версия должна лежать в папке программы " + app;
+        if (!string.Equals(Path.GetFileName(full), "QuantumBook.exe", StringComparison.OrdinalIgnoreCase)) return "запустить можно только QuantumBook.exe";
+        if (!File.Exists(full)) return "файл не найден: " + full;
+        return null;
+    }
+
+    private RecorderResponse Restart(string? exe)
+    {
+        var problem = ValidateExe(exe, _appDirectory);
+        if (problem is not null) return RecorderResponse.Fail(problem);
+        _restart(Path.GetFullPath(exe!));
+        return new RecorderResponse { Ok = true, Message = "запись перезапускается на новой версии" };
+    }
+
+    private RecorderResponse Stop()
+    {
+        _stop();
+        return new RecorderResponse { Ok = true, Message = "запись останавливается" };
+    }
+
+    private RecorderResponse CheckCompleteness(string? dayText)
+    {
+        if (!DateOnly.TryParseExact(dayText, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+        {
+            return RecorderResponse.Fail("нужен день в виде yyyy-MM-dd");
+        }
+
+        return StartJob($"Проверяю полноту за {day:yyyy-MM-dd} (UTC)…", (progress, cancel) => CheckCompletenessAsync(day, progress, cancel));
+    }
+
+    private RecorderResponse StartJob(string title, Func<IProgress<string>, CancellationToken, Task<string>> work)
+    {
+        lock (_jobLock)
+        {
+            if (_jobRunning) return RecorderResponse.Fail("уже идёт другая задача: " + _job);
+            _jobRunning = true;
+            _job = title;
+        }
+
+        var progress = new Progress<string>(message =>
+        {
+            lock (_jobLock)
+            {
+                if (_jobRunning) _job = message;
+            }
+        });
+        _ = Task.Run(async () =>
+        {
+            string result;
+            try
+            {
+                result = await work(progress, _cancel.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                result = "задача прервана: запись останавливается";
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or HttpRequestException)
+            {
+                result = "задача не удалась: " + exception.Message;
+            }
+
+            lock (_jobLock)
+            {
+                _job = result;
+                _jobRunning = false;
+            }
+        });
+        return new RecorderResponse { Ok = true, Message = title };
+    }
+
+    private async Task<string> SaveFixturesAsync(IProgress<string> progress, CancellationToken cancel)
+    {
+        var (directory, files) = await _host.SaveFixturesAsync().ConfigureAwait(false);
+        var saved = files.Where(f => f.Frames > 0).ToList();
+        var lines = files.Select(f => f.Frames > 0
+            ? $"{f.Name}: {RecorderText.Number(f.Frames)} кадров, {RecorderText.Number(f.InputBytes / 1024)} КБ" + (f.Truncated ? " (обрезано до 1 МБ)" : string.Empty)
+            : $"{f.Name}: {f.Problem}");
+        return saved.Count == 0
+            ? "Эталоны не сохранены: " + string.Join("; ", lines)
+            : $"Эталоны сохранены в {directory}\n" + string.Join("\n", lines);
+    }
+
+    private async Task<string> CheckCompletenessAsync(DateOnly day, IProgress<string> progress, CancellationToken cancel)
+    {
+        var dayProgress = new Progress<string>(message => progress.Report($"Полнота за {day:yyyy-MM-dd}: {message}"));
+        var results = await _host.CheckCompletenessAsync(day, dayProgress).ConfigureAwait(false);
+        var lines = results.Select(r => r.Run switch
+        {
+            null => $"{r.Venue.Name}: {r.Problem}",
+            { Result: { } result, ReportPath: { } path } =>
+                $"{r.Venue.Name}: за день {RecorderText.Percent(result.DayPercent)} %"
+                + (result.RecordingPercent is { } p ? $", пока шла запись {RecorderText.Percent(p)} %" : string.Empty)
+                + $" · нет у нас {RecorderText.Number(result.Missing)} из {RecorderText.Number(result.ArchiveTrades)} · отчёт: {path}",
+            { Fetch: var fetch } => $"{r.Venue.Name}: {fetch.Message}",
+        });
+        return string.Join("\n", lines);
+    }
+
+    public void Dispose()
+    {
+        _cancel.Cancel();
+        _cancel.Dispose();
+    }
+}
+
+/// <summary>Числа в русском формате для итогов задач.</summary>
+public static class RecorderText
+{
+    public static readonly CultureInfo Russian = CultureInfo.GetCultureInfo("ru-RU");
+
+    public static string Number(long value) => value.ToString("N0", Russian);
+
+    public static string Percent(double value) => value.ToString("0.000", Russian);
+}
+
+/// <summary>Снимок состояния записи из <see cref="MarketHost"/> (только чтение готовых кадров актора).</summary>
+public static class SnapshotBuilder
+{
+    public const int TapeRows = 60;
+
+    public static RecorderSnapshot Build(MarketHost host, RecorderIdentity identity, bool keepAwake, bool startWithWindows, string? job, bool jobRunning)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        ArgumentNullException.ThrowIfNull(identity);
+        return new RecorderSnapshot
+        {
+            Version = identity.Version,
+            Run = identity.Run,
+            Exe = identity.Exe,
+            ProcessId = identity.ProcessId,
+            StartedUs = identity.StartedUs,
+            NowUs = host.NowUs,
+            KeepAwake = keepAwake,
+            StartWithWindows = startWithWindows,
+            DataRoot = host.DataRoot,
+            LogsDirectory = host.LogsDirectory,
+            QualityWritten = host.Quality.Written,
+            QualityLost = host.Quality.Lost,
+            Job = job,
+            JobRunning = jobRunning,
+            Venues = [.. host.Venues.Select(Venue)],
+        };
+    }
+
+    private static VenueSnapshot Venue(MarketVenue venue)
+    {
+        SessionSnapshot? session = null;
+        if (venue.Session is { } s)
+        {
+            var status = s.Status;
+            var spec = s.Spec;
+            session = new SessionSnapshot(
+                s.SpecSource,
+                spec.SpecVersion,
+                spec.PriceDecimals,
+                spec.QtyDecimals,
+                [.. status.Connections],
+                status.RestRequests,
+                status.LimitedUntilUs,
+                status.RestIssue,
+                status.ClockOffsetMs,
+                status.RoundTripMs,
+                s.Runner.QueueLength,
+                s.Runner.Overflows,
+                s.Latest is { } frame ? Frame(frame) : null);
+        }
+
+        return new VenueSnapshot(venue.Name, venue.Id.ToString(), venue.Id.Symbol, venue.Startup, venue.Journal.Status, session);
+    }
+
+    private static FrameSnapshot Frame(InstrumentFrame frame) => new(
+        frame.Version,
+        frame.NowUs,
+        frame.QueueLagMs,
+        frame.ProcessingErrors,
+        frame.LastProcessingError,
+        [.. frame.Streams.Select(Stream)],
+        [.. frame.Tape.Take(TapeRows).Select(t => new TapeTrade(t.Meta.EventTimeUs, t.Price, t.Qty, t.Aggressor, (t.Meta.Flags & EventFlags.Backfill) != 0))]);
+
+    private static StreamSnapshot Stream(StreamHealth s) => new(
+        s.Stream.Kind,
+        s.Stream.Variant,
+        s.Role,
+        s.State,
+        s.Connected,
+        s.Reason,
+        s.Frames,
+        s.Events,
+        s.FramesPerSecond,
+        s.LatencyP50Ms,
+        s.LatencyP99Ms,
+        s.Gaps,
+        s.GapSeconds,
+        s.Resyncs,
+        s.Duplicates,
+        s.Late,
+        s.ParseErrors,
+        s.Backfilled,
+        s.LastEventTimeUs);
+}

@@ -4,64 +4,55 @@ using Avalonia.Platform;
 using Avalonia.Threading;
 using QuantumBook.App.ViewModels;
 using QuantumBook.MarketData.Pipeline;
+using QuantumBook.Recorder;
 
 namespace QuantumBook.App.Services;
 
-/// <summary>Что значок у часов умеет делать с приложением (реализует <see cref="AppFlow"/>).</summary>
-internal interface ITrayActions
+/// <summary>Что значок записи у часов умеет делать (реализует <see cref="RecorderFlow"/>).</summary>
+internal interface IRecorderTrayActions
 {
-    void ShowWindow();
-    void ShowDiagnostics();
-    void Exit();
+    void OpenWindow();
     void SetStartWithWindows(bool value);
     void SetKeepAwake(bool value);
-    void SetRunInBackground(bool value);
+    void Exit();
 }
 
 /// <summary>
-/// Значок у часов (этап 4А): запись идёт, пока приложение запущено, даже без окон. Подсказка значка — состояние
-/// записи по биржам, меню — открыть, диагностика, настройки фоновой записи, выход.
+/// Значок процесса записи у часов (ADR-0014): подсказка — состояние записи по биржам; меню — открыть окно, автозапуск,
+/// запрет сна, остановка записи. Щелчок по значку открывает окно.
 /// </summary>
-internal sealed class TrayController : IDisposable
+internal sealed class RecorderTray : IDisposable
 {
     private readonly TrayIcon _icon;
-    private readonly NativeMenuItem _autostart;
-    private readonly NativeMenuItem _awake;
-    private readonly NativeMenuItem _background;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly Func<MarketHost?> _market;
 
-    public TrayController(ITrayActions actions, Func<MarketHost?> market, bool startWithWindows, bool keepAwake, bool runInBackground)
+    public RecorderTray(IRecorderTrayActions actions, Func<MarketHost?> market, bool startWithWindows, bool keepAwake)
     {
         _market = market;
         var open = new NativeMenuItem("Открыть Quantum Book");
-        open.Click += (_, _) => actions.ShowWindow();
-        var diagnostics = new NativeMenuItem("Диагностика записи");
-        diagnostics.Click += (_, _) => actions.ShowDiagnostics();
-        _autostart = Toggle("Запускать вместе с Windows", startWithWindows, actions.SetStartWithWindows);
-        _awake = Toggle("Не давать ПК засыпать во время записи", keepAwake, actions.SetKeepAwake);
-        _background = Toggle("Закрытие окна — запись продолжается в фоне", runInBackground, actions.SetRunInBackground);
-        var exit = new NativeMenuItem("Выход (запись остановится)");
+        open.Click += (_, _) => actions.OpenWindow();
+        var autostart = Toggle("Запускать запись вместе с Windows", startWithWindows, actions.SetStartWithWindows);
+        var awake = Toggle("Не давать ПК засыпать во время записи", keepAwake, actions.SetKeepAwake);
+        var exit = new NativeMenuItem("Остановить запись");
         exit.Click += (_, _) => actions.Exit();
 
         var menu = new NativeMenu();
         menu.Items.Add(open);
-        menu.Items.Add(diagnostics);
         menu.Items.Add(new NativeMenuItemSeparator());
-        menu.Items.Add(_autostart);
-        menu.Items.Add(_awake);
-        menu.Items.Add(_background);
+        menu.Items.Add(autostart);
+        menu.Items.Add(awake);
         menu.Items.Add(new NativeMenuItemSeparator());
         menu.Items.Add(exit);
 
         _icon = new TrayIcon
         {
             Icon = new WindowIcon(AssetLoader.Open(new Uri("avares://QuantumBook/Assets/quantum-book.ico"))),
-            ToolTipText = "Quantum Book",
+            ToolTipText = "Quantum Book — запись",
             Menu = menu,
             IsVisible = true,
         };
-        _icon.Clicked += (_, _) => actions.ShowWindow();
+        _icon.Clicked += (_, _) => actions.OpenWindow();
         if (Application.Current is { } app)
         {
             TrayIcon.SetIcons(app, [_icon]);

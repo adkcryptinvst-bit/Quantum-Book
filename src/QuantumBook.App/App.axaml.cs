@@ -5,11 +5,21 @@ using QuantumBook.App.Services;
 
 namespace QuantumBook.App;
 
+/// <summary>Роль процесса (ADR-0014): окно программы или фоновая запись рынка.</summary>
+internal enum AppRole
+{
+    Window = 1,
+    Recorder,
+}
+
 public sealed partial class QuantumBookApp : Application
 {
     internal static SingleInstance? Instance { get; set; }
 
+    internal static AppRole Role { get; set; } = AppRole.Window;
+
     private AppFlow? _flow;
+    private RecorderFlow? _recorder;
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
 
@@ -17,9 +27,17 @@ public sealed partial class QuantumBookApp : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            _flow = new AppFlow(desktop);
-            Instance?.Listen(() => Avalonia.Threading.Dispatcher.UIThread.Post(_flow.BringToFront));
-            _flow.Start();
+            if (Role == AppRole.Recorder)
+            {
+                _recorder = new RecorderFlow(desktop);
+                _recorder.Start();
+            }
+            else
+            {
+                _flow = new AppFlow(desktop);
+                Instance?.Listen(() => Avalonia.Threading.Dispatcher.UIThread.Post(_flow.BringToFront));
+                _flow.Start();
+            }
         }
 
         base.OnFrameworkInitializationCompleted();

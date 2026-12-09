@@ -28,5 +28,6 @@
     <ProjectReference Include="..\QuantumBook.MarketData\QuantumBook.MarketData.csproj" />
     <ProjectReference Include="..\QuantumBook.Exchanges\QuantumBook.Exchanges.csproj" />
     <ProjectReference Include="..\QuantumBook.Storage\QuantumBook.Storage.csproj" />
+    <ProjectReference Include="..\QuantumBook.Recorder\QuantumBook.Recorder.csproj" />
   </ItemGroup>
 </Project>

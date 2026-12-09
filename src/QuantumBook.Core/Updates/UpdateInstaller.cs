@@ -104,6 +104,22 @@ public sealed class UpdateInstaller(HttpClient http, string appDirectory)
     }
 
     /// <summary>
+    /// Самая новая целая сборка в <c>app\versions</c> (по номеру сборки CI) — её запускает значок записи «Открыть
+    /// Quantum Book» (ADR-0014). <see langword="null"/>, если установленных сборок нет.
+    /// </summary>
+    public static string? NewestExe(string appDirectory)
+    {
+        var versions = Path.Combine(appDirectory, "versions");
+        if (!Directory.Exists(versions)) return null;
+        return Directory.GetDirectories(versions)
+            .Select(d => (Path: d, Tag: ReleaseCatalog.TryParseTag(Path.GetFileName(d))))
+            .Where(x => x.Tag is not null && IsComplete(x.Path, x.Tag.Value.Run))
+            .OrderByDescending(x => x.Tag!.Value.Run)
+            .Select(x => Path.Combine(x.Path, ExeName))
+            .FirstOrDefault();
+    }
+
+    /// <summary>
     /// Оставляет <paramref name="keep"/> самых новых сборок; папки работающей и ожидающей версии не удаляются никогда.
     /// Занятые файлы пропускаются. Возвращает удалённые теги.
     /// </summary>

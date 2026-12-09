@@ -83,5 +83,5 @@ if ($activate.ExitCode -ne 0) {
 
 Write-Host "Готово: $tag в $target. Ярлык «Quantum Book» на рабочем столе указывает на неё." -ForegroundColor Green
 if (Get-Process -Name "QuantumBook" -ErrorAction SilentlyContinue) {
-    Write-Host "Запущенная копия продолжает работу и запись; новая версия откроется при следующем запуске."
+    Write-Host "Запущенная копия продолжает работу и запись. Окно откроется в новой версии при следующем запуске; запись обновится кнопкой «Обновить запись» в Диагностике или после перезагрузки Windows."
 }

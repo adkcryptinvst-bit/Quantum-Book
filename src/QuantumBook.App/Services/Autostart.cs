@@ -4,13 +4,14 @@ using Microsoft.Win32;
 namespace QuantumBook.App.Services;
 
 /// <summary>
-/// Запуск вместе с Windows (Q16): запись <c>HKCU\Software\Microsoft\Windows\CurrentVersion\Run</c> → «exe --autostart».
-/// Приложение тогда стартует без окон, со значком у часов, и сразу пишет рынок; окно входа — по щелчку на значке.
+/// Запуск записи вместе с Windows (Q16, ADR-0014): <c>HKCU\Software\Microsoft\Windows\CurrentVersion\Run</c> →
+/// «exe --recorder». Стартует только процесс записи — без окон, со значком у часов; окно открывается по щелчку на значке.
+/// После установки обновления автозапуск переводится на новую версию: перезагрузка Windows сама обновляет запись.
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal static class Autostart
 {
-    public const string Argument = "--autostart";
+    public const string Argument = RecorderFlow.Argument;
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "Quantum Book";
 

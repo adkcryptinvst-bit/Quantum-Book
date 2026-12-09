@@ -1,0 +1,212 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using QuantumBook.Exchanges.Live;
+using QuantumBook.MarketData.Events;
+using QuantumBook.MarketData.Pipeline;
+using QuantumBook.Storage.RawJournal;
+
+namespace QuantumBook.Recorder;
+
+/// <summary>
+/// Канал «окно ↔ запись» (ADR-0014): именованный канал Windows только для текущего пользователя. Сообщение —
+/// длина (4 байта, little-endian) и JSON. Окно спрашивает, запись отвечает; запись сама ничего не шлёт.
+/// Версия протокола растёт только при несовместимых изменениях: старая запись и новое окно должны понимать
+/// друг друга, иначе окно предлагает «Обновить запись».
+/// </summary>
+public static class RecorderProtocol
+{
+    public const int Version = 1;
+    public const int MaxMessageBytes = 16 << 20;
+
+    /// <summary>
+    /// Имя канала: своё для пользователя Windows. Сам канал создаётся с <c>PipeOptions.CurrentUserOnly</c> —
+    /// другой пользователь подключиться не может.
+    /// </summary>
+    public static string PipeName(string? userKey = null)
+    {
+        userKey ??= Environment.UserDomainName + "\\" + Environment.UserName;
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(userKey.ToUpperInvariant()));
+        return "QuantumBook.Recorder." + Convert.ToHexString(hash, 0, 8);
+    }
+
+    public static async Task WriteAsync(Stream stream, ReadOnlyMemory<byte> payload, CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (payload.Length > MaxMessageBytes) throw new InvalidDataException($"сообщение {payload.Length} байт больше предела {MaxMessageBytes}");
+        var header = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
+        await stream.WriteAsync(header, cancel).ConfigureAwait(false);
+        await stream.WriteAsync(payload, cancel).ConfigureAwait(false);
+        await stream.FlushAsync(cancel).ConfigureAwait(false);
+    }
+
+    /// <summary>Читает одно сообщение; <see langword="null"/> — собеседник закрыл канал.</summary>
+    public static async Task<byte[]?> ReadAsync(Stream stream, CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        var header = new byte[4];
+        if (!await ReadExactlyOrEndAsync(stream, header, cancel).ConfigureAwait(false)) return null;
+        var length = BinaryPrimitives.ReadInt32LittleEndian(header);
+        if (length < 0 || length > MaxMessageBytes) throw new InvalidDataException($"неверная длина сообщения: {length}");
+        var payload = new byte[length];
+        if (!await ReadExactlyOrEndAsync(stream, payload, cancel).ConfigureAwait(false)) throw new EndOfStreamException("канал закрыт посреди сообщения");
+        return payload;
+    }
+
+    private static async Task<bool> ReadExactlyOrEndAsync(Stream stream, byte[] buffer, CancellationToken cancel)
+    {
+        var read = 0;
+        while (read < buffer.Length)
+        {
+            var n = await stream.ReadAsync(buffer.AsMemory(read), cancel).ConfigureAwait(false);
+            if (n == 0)
+            {
+                if (read == 0) return false;
+                throw new EndOfStreamException("канал закрыт посреди сообщения");
+            }
+
+            read += n;
+        }
+
+        return true;
+    }
+
+    public static byte[] Serialize(RecorderRequest request) => JsonSerializer.SerializeToUtf8Bytes(request, RecorderJson.Default.RecorderRequest);
+
+    public static byte[] Serialize(RecorderResponse response) => JsonSerializer.SerializeToUtf8Bytes(response, RecorderJson.Default.RecorderResponse);
+
+    public static RecorderRequest? ParseRequest(byte[] payload) => JsonSerializer.Deserialize(payload, RecorderJson.Default.RecorderRequest);
+
+    public static RecorderResponse? ParseResponse(byte[] payload) => JsonSerializer.Deserialize(payload, RecorderJson.Default.RecorderResponse);
+}
+
+/// <summary>Что окно просит у записи.</summary>
+public enum RecorderOp
+{
+    /// <summary>Снимок состояния (раз в полсекунды, пока окно открыто).</summary>
+    Snapshot = 1,
+
+    /// <summary>«Сохранить эталон»: последние 30 с каждого потока в <c>data\fixtures</c>.</summary>
+    SaveFixtures,
+
+    /// <summary>«Проверить полноту» за день <see cref="RecorderRequest.Day"/> (UTC).</summary>
+    CheckCompleteness,
+
+    /// <summary>«Обновить запись»: запустить <see cref="RecorderRequest.Exe"/> в роли записи и выйти (перерыв 10–20 с).</summary>
+    Restart,
+
+    /// <summary>Остановить запись.</summary>
+    Stop,
+}
+
+public sealed record RecorderRequest
+{
+    public required RecorderOp Op { get; init; }
+    public int Protocol { get; init; } = RecorderProtocol.Version;
+
+    /// <summary>День для проверки полноты, <c>yyyy-MM-dd</c>.</summary>
+    public string? Day { get; init; }
+
+    /// <summary>Новая версия программы для «Обновить запись»: только <c>QuantumBook.exe</c> в папке <c>app</c>.</summary>
+    public string? Exe { get; init; }
+}
+
+public sealed record RecorderResponse
+{
+    public bool Ok { get; init; }
+    public string? Error { get; init; }
+    public string? Message { get; init; }
+    public RecorderSnapshot? Snapshot { get; init; }
+
+    public static RecorderResponse Fail(string error) => new() { Ok = false, Error = error };
+}
+
+/// <summary>
+/// Снимок состояния записи для окна (ADR-0010: окно видит только подготовленные данные, без форматов бирж).
+/// Числа — как есть, подписи строит окно.
+/// </summary>
+public sealed record RecorderSnapshot
+{
+    public int Protocol { get; init; } = RecorderProtocol.Version;
+
+    /// <summary>Версия программы записи, например <c>0.4.15 (main)</c>.</summary>
+    public required string Version { get; init; }
+
+    /// <summary>Номер сборки CI (0 — сборка разработчика).</summary>
+    public int Run { get; init; }
+
+    public required string Exe { get; init; }
+    public int ProcessId { get; init; }
+    public long StartedUs { get; init; }
+    public long NowUs { get; init; }
+    public bool KeepAwake { get; init; }
+    public bool StartWithWindows { get; init; }
+    public required string DataRoot { get; init; }
+    public required string LogsDirectory { get; init; }
+    public long QualityWritten { get; init; }
+    public long QualityLost { get; init; }
+
+    /// <summary>Текст текущей или последней задачи (эталоны, полнота).</summary>
+    public string? Job { get; init; }
+
+    public bool JobRunning { get; init; }
+    public required IReadOnlyList<VenueSnapshot> Venues { get; init; }
+}
+
+public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session);
+
+public sealed record SessionSnapshot(
+    string SpecSource,
+    int SpecVersion,
+    int PriceDecimals,
+    int QtyDecimals,
+    IReadOnlyList<ConnectionStatus> Connections,
+    long RestRequests,
+    long? LimitedUntilUs,
+    string? RestIssue,
+    double? ClockOffsetMs,
+    double? RoundTripMs,
+    int QueueLength,
+    long Overflows,
+    FrameSnapshot? Frame);
+
+public sealed record FrameSnapshot(
+    long Version,
+    long NowUs,
+    double QueueLagMs,
+    long ProcessingErrors,
+    string? LastProcessingError,
+    IReadOnlyList<StreamSnapshot> Streams,
+    IReadOnlyList<TapeTrade> Tape);
+
+public sealed record StreamSnapshot(
+    string Kind,
+    string Variant,
+    StreamRole Role,
+    StreamState State,
+    bool Connected,
+    string? Reason,
+    long Frames,
+    long Events,
+    double FramesPerSecond,
+    double? LatencyP50Ms,
+    double? LatencyP99Ms,
+    long Gaps,
+    double GapSeconds,
+    long Resyncs,
+    long Duplicates,
+    long Late,
+    long ParseErrors,
+    long Backfilled,
+    long LastEventTimeUs);
+
+/// <summary>Сделка ленты: время биржи, цена и количество в масштабе инструмента.</summary>
+public sealed record TapeTrade(long TimeUs, long Price, long Qty, Aggressor Aggressor, bool Backfill);
+
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web, UseStringEnumConverter = true)]
+[JsonSerializable(typeof(RecorderRequest))]
+[JsonSerializable(typeof(RecorderResponse))]
+internal sealed partial class RecorderJson : JsonSerializerContext;

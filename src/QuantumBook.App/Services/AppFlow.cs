@@ -9,16 +9,17 @@ using QuantumBook.App.Views;
 using QuantumBook.Core.Common;
 using QuantumBook.Core.Profile;
 using QuantumBook.Core.Security;
+using QuantumBook.Recorder;
 
 namespace QuantumBook.App.Services;
 
 /// <summary>
-/// Порядок окон: первый запуск или вход → подготовка → главное окно; блокировка → вход поверх скрытого главного окна.
-/// Запись рынка (этап 4А) идёт с запуска приложения, ещё до входа (Q16), и до явного «Выхода»: закрытие окна
-/// сворачивает приложение в значок у часов. Без записи (первый запуск, ошибка профиля) закрытие окна — выход.
+/// Окно Quantum Book (ADR-0014). Порядок окон: первый запуск или вход → подготовка → главное окно; блокировка → вход
+/// поверх скрытого главного окна. Рынок пишет отдельный процесс записи: окно запускает его, если он не идёт (ещё до
+/// входа, Q16), и получает от него снимки по каналу. Закрытие окна завершает только окно — запись продолжается.
 /// </summary>
-[System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1001", Justification = "Сбор рынка, значок у часов и обновления живут с запуска до выхода из приложения: освобождаются в ExitApplication и в Exit.")]
-internal sealed class AppFlow : ITrayActions
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1001", Justification = "Связь с записью и обновления живут до выхода из окна: освобождаются в Exit.")]
+internal sealed class AppFlow
 {
     private readonly IClassicDesktopStyleApplicationLifetime _desktop;
     private readonly QuantumPaths _paths = QuantumPaths.FromEnvironment();
@@ -30,13 +31,11 @@ internal sealed class AppFlow : ITrayActions
     private OwnerAuthService? _auth;
     private Window? _current;
     private MainWindow? _main;
-    private MarketHost? _market;
     private readonly UpdateService _updates;
+    private readonly RecorderLink _recorder;
     private DiagnosticsWindow? _diagnostics;
     private AutoLockTimer? _autoLock;
     private DispatcherTimer? _autoLockCheck;
-    private readonly bool _autostarted;
-    private TrayController? _tray;
     private bool _locked;
     private bool _closingMainForReset;
     private bool _sessionHooked;
@@ -45,16 +44,18 @@ internal sealed class AppFlow : ITrayActions
     public AppFlow(IClassicDesktopStyleApplicationLifetime desktop)
     {
         _desktop = desktop;
-        _autostarted = desktop.Args?.Contains(Autostart.Argument) == true;
         _updates = new UpdateService(_paths);
-        _updates.Installed += _ => Dispatcher.UIThread.Post(ApplyRecordingSettings);
+
+        // Перезагрузка Windows сама переводит запись на новую версию: автозапуск указывает на самую новую сборку.
+        _updates.Installed += exe =>
+        {
+            if (OperatingSystem.IsWindows()) Autostart.RetargetIfEnabled(exe);
+        };
+        _recorder = new RecorderLink(new RecorderClient(RecorderProtocol.PipeName()), TimeSpan.FromMilliseconds(500));
         _desktop.Exit += (_, _) =>
         {
             _exiting = true;
-            if (_market is { } market) StopMarket(market);
-            NativeMethods.KeepSystemAwake(false);
-            _tray?.Dispose();
-            _tray = null;
+            _recorder.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(3));
             _updates.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(3));
         };
         _profiles = new ProfileStore(_paths);
@@ -77,12 +78,8 @@ internal sealed class AppFlow : ITrayActions
                 _auth = new OwnerAuthService(_profiles, loaded.Profile!, _time, _log);
 
                 // Рынок пишется сразу, до входа: данные публичные, вход защищает только окна (Q16).
-                StartMarket();
-                if (!_autostarted)
-                {
-                    ShowLogin(unlock: false);
-                }
-
+                StartRecorder();
+                ShowLogin(unlock: false);
                 break;
             default:
                 ShowProblem(loaded);
@@ -90,31 +87,13 @@ internal sealed class AppFlow : ITrayActions
         }
     }
 
-    /// <summary>Повторный запуск exe и щелчок по значку у часов: показать то окно, которое сейчас уместно.</summary>
-    public void BringToFront() => ShowWindow();
-
-    public void ShowWindow()
+    /// <summary>Повторный запуск exe (в том числе щелчок по значку записи у часов): показать текущее окно.</summary>
+    public void BringToFront()
     {
-        if (_exiting)
+        var window = _current;
+        if (window is null || _exiting)
         {
             return;
-        }
-
-        var window = _current;
-        if (window is null)
-        {
-            if (_auth is null)
-            {
-                return;
-            }
-
-            if (_main is null || _locked)
-            {
-                ShowLogin(unlock: _main is not null);
-                return;
-            }
-
-            window = _current = _main;
         }
 
         if (window.WindowState == WindowState.Minimized)
@@ -126,66 +105,19 @@ internal sealed class AppFlow : ITrayActions
         window.Activate();
     }
 
-    public void ShowDiagnostics()
+    /// <summary>Запускает процесс записи, если он не идёт, и связь с ним.</summary>
+    private void StartRecorder()
     {
-        ShowWindow();
-        if (_main is { IsVisible: true } && !_locked)
+        var problem = RecorderProcess.EnsureRunning();
+        if (problem is not null)
         {
-            OpenDiagnostics();
+            _log.Write("recorder", "start failed: " + problem);
         }
+
+        _recorder.Start();
     }
 
-    public void Exit() => ExitApplication();
-
-    public void SetStartWithWindows(bool value) => ChangeSettings(_settings with { StartWithWindows = value });
-
-    public void SetKeepAwake(bool value) => ChangeSettings(_settings with { KeepAwakeWhileRecording = value });
-
-    public void SetRunInBackground(bool value) => ChangeSettings(_settings with { RunInBackground = value });
-
-    private bool KeepsRecordingInBackground => _settings.RunInBackground && _market is not null && !_exiting;
-
-    private void ChangeSettings(AppSettings settings)
-    {
-        _settings = settings;
-        try
-        {
-            _settingsStore.Save(settings);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
-        {
-            // Настройка действует до выхода; сохранить не удалось — при следующем запуске будет прежняя.
-        }
-
-        ApplyRecordingSettings();
-    }
-
-    /// <summary>Сон Windows и автозапуск — по настройкам; автозапуск указывает на самую новую установленную версию.</summary>
-    private void ApplyRecordingSettings()
-    {
-        NativeMethods.KeepSystemAwake(_market is not null && _settings.KeepAwakeWhileRecording && !_exiting);
-        var exe = _updates.PendingExe ?? Environment.ProcessPath;
-        if (OperatingSystem.IsWindows() && exe is not null)
-        {
-            Autostart.Apply(_settings.StartWithWindows, exe);
-        }
-    }
-
-    /// <summary>Запуск записи рынка (один раз за работу приложения) и значка у часов.</summary>
-    private void StartMarket()
-    {
-        if (_market is not null || _exiting)
-        {
-            return;
-        }
-
-        _market = new MarketHost(_settings.DataPath, _paths.LogsDirectory);
-        _market.Start();
-        _tray ??= new TrayController(this, () => _market, _settings.StartWithWindows, _settings.KeepAwakeWhileRecording, _settings.RunInBackground);
-        ApplyRecordingSettings();
-    }
-
-    /// <summary>Выход: запись дописывается на диск (не дольше 10 с), значок убирается, сон снова разрешён.</summary>
+    /// <summary>Выход из окна. Запись (отдельный процесс) продолжается.</summary>
     private void ExitApplication()
     {
         if (_exiting)
@@ -194,32 +126,7 @@ internal sealed class AppFlow : ITrayActions
         }
 
         _exiting = true;
-        _tray?.Dispose();
-        _tray = null;
-        if (_market is { } market)
-        {
-            StopMarket(market);
-        }
-
-        NativeMethods.KeepSystemAwake(false);
         _desktop.Shutdown();
-    }
-
-    /// <summary>Закрыто окно переднего плана: при идущей записи остаёмся значком у часов, иначе выходим.</summary>
-    private void OnForegroundClosed()
-    {
-        if (_exiting)
-        {
-            return;
-        }
-
-        if (KeepsRecordingInBackground)
-        {
-            _current = null;
-            return;
-        }
-
-        ExitApplication();
     }
 
     private void ShowFirstRun()
@@ -245,6 +152,7 @@ internal sealed class AppFlow : ITrayActions
         _settings = settings;
         _auth = new OwnerAuthService(_profiles, profile, _time, _log);
         _log.Write("profile", "created");
+        StartRecorder();
         ShowStartup("password");
     }
 
@@ -293,28 +201,9 @@ internal sealed class AppFlow : ITrayActions
             return;
         }
 
-        // Запись обычно уже идёт с запуска (до входа); после первого запуска профиля — начинается здесь.
-        StartMarket();
-        var market = _market!;
-        var mainModel = new MainViewModel(_auth.Profile, _settings, market, _updates, () => Lock("manual"), ChangePassword, OpenDiagnostics, RestartToNewVersion);
+        var mainModel = new MainViewModel(_auth.Profile, _settings, _recorder, _updates, () => Lock("manual"), ChangePassword, OpenDiagnostics, RestartToNewVersion);
         var main = new MainWindow { DataContext = mainModel };
         _main = main;
-        main.Closing += (_, e) =>
-        {
-            if (_closingMainForReset || !KeepsRecordingInBackground)
-            {
-                return;
-            }
-
-            // Закрытие окна при идущей записи — в значок у часов; остановка записи — только «Выход».
-            e.Cancel = true;
-            foreach (var owned in main.OwnedWindows.ToList())
-            {
-                owned.Close();
-            }
-
-            main.Hide();
-        };
         main.Closed += (_, _) =>
         {
             mainModel.Dispose();
@@ -337,22 +226,9 @@ internal sealed class AppFlow : ITrayActions
         HookWindowsSessionLock();
     }
 
-    /// <summary>Останавливает сбор: дописывает журнал на диск (не дольше 10 с, чтобы выход не зависал).</summary>
-    private void StopMarket(MarketHost market)
-    {
-        if (ReferenceEquals(_market, market)) _market = null;
-        try
-        {
-            market.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(10));
-        }
-        catch (AggregateException)
-        {
-        }
-    }
-
     private void OpenDiagnostics()
     {
-        if (_main is null || _market is null || _locked)
+        if (_main is null || _locked)
         {
             return;
         }
@@ -363,7 +239,7 @@ internal sealed class AppFlow : ITrayActions
             return;
         }
 
-        var model = new DiagnosticsViewModel(_market, _updates, RestartToNewVersion);
+        var model = new DiagnosticsViewModel(_recorder, _updates, RestartToNewVersion);
         var window = new DiagnosticsWindow { DataContext = model };
         window.Closed += (_, _) =>
         {
@@ -377,8 +253,8 @@ internal sealed class AppFlow : ITrayActions
     }
 
     /// <summary>
-    /// Перезапуск на установленную новую версию: она стартует и ждёт выхода этой копии; эта закрывается как при
-    /// закрытии окна (журнал дописывается на диск). Пропуск записи — несколько секунд, он виден в журнале качества.
+    /// Перезапуск окна на установленную новую версию: она стартует и ждёт выхода этой копии. Запись не прерывается —
+    /// её обновляет отдельная кнопка «Обновить запись» в «Диагностике».
     /// </summary>
     private void RestartToNewVersion()
     {
@@ -404,17 +280,8 @@ internal sealed class AppFlow : ITrayActions
             owned.Close();
         }
 
-        // Окно было свёрнуто в значок у часов — окно входа не всплывает само, оно покажется по щелчку на значке.
-        var visible = _main.IsVisible;
         _main.Hide();
-        if (visible)
-        {
-            ShowLogin(unlock: true);
-        }
-        else
-        {
-            _current = null;
-        }
+        ShowLogin(unlock: true);
     }
 
     private void ResetProfile()
@@ -461,7 +328,10 @@ internal sealed class AppFlow : ITrayActions
         Present(window);
     }
 
-    /// <summary>Показывает окно на переднем плане и закрывает предыдущее (кроме скрытого главного окна).</summary>
+    /// <summary>
+    /// Показывает окно на переднем плане и закрывает предыдущее (кроме скрытого главного окна). Если владелец закрывает
+    /// окно, которое сейчас на переднем плане, окно программы завершается (запись идёт дальше).
+    /// </summary>
     private void Present(Window window)
     {
         var previous = _current;
@@ -470,7 +340,7 @@ internal sealed class AppFlow : ITrayActions
         {
             if (ReferenceEquals(_current, window))
             {
-                OnForegroundClosed();
+                ExitApplication();
             }
         };
         window.Show();
