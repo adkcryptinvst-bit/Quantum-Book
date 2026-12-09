@@ -7,6 +7,7 @@ using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Instruments;
 using QuantumBook.MarketData.Numerics;
 using QuantumBook.MarketData.Pipeline;
+using QuantumBook.Recorder;
 
 namespace QuantumBook.App.ViewModels;
 
@@ -68,17 +69,20 @@ internal static class MarketText
 /// <summary>Строка ленты сделок.</summary>
 internal sealed record TapeRow(string Time, string Price, string Qty, bool IsBuy, bool IsBackfill);
 
-/// <summary>Лента сделок одной биржи (этап 2Б): последние сделки, покупки — #3FB8FF, продажи — #FF9A3C.</summary>
-internal sealed class TapeViewModel(MarketVenue venue) : ObservableObject
+/// <summary>
+/// Лента сделок одной биржи: последние сделки из снимка процесса записи (ADR-0014), покупки — #3FB8FF,
+/// продажи — #FF9A3C. Нет связи с записью — лента замирает, статус говорит почему.
+/// </summary>
+internal sealed class TapeViewModel(RecorderLink link, string instrument, string title) : ObservableObject
 {
     public const int Rows = 60;
 
     private long _version = -1;
     private IReadOnlyList<TapeRow> _trades = [];
-    private string _status = "запуск…";
+    private string _status = "жду запись…";
     private string _dot = "limited";
 
-    public string Title { get; } = $"{venue.Name} · {venue.Id.Symbol} perp";
+    public string Title { get; } = title;
 
     public IReadOnlyList<TapeRow> Trades
     {
@@ -112,9 +116,17 @@ internal sealed class TapeViewModel(MarketVenue venue) : ObservableObject
 
     public void Refresh()
     {
-        if (venue.Session?.Latest is not { } frame)
+        if (!link.Connected)
         {
-            Status = venue.Startup ?? "запуск…";
+            Status = "нет связи с записью: " + (link.Error ?? "запись не отвечает");
+            Dot = link.Latest is null ? "limited" : "failed";
+            return;
+        }
+
+        var venue = link.Latest?.Venues.FirstOrDefault(v => v.Instrument == instrument);
+        if (venue?.Session is not { Frame: { } frame } session)
+        {
+            Status = venue?.Startup ?? "запуск…";
             Dot = "limited";
             return;
         }
@@ -128,14 +140,13 @@ internal sealed class TapeViewModel(MarketVenue venue) : ObservableObject
 
         if (frame.Version == _version) return;
         _version = frame.Version;
-        var spec = frame.Spec;
-        var priceShown = Math.Max(0, spec.PriceDecimals);
+        var priceShown = Math.Max(0, session.PriceDecimals);
         Trades = [.. frame.Tape.Take(Rows).Select(t => new TapeRow(
-            MarketText.TimeUtc(t.Meta.EventTimeUs),
-            MarketText.Units(t.Price, spec.PriceDecimals, priceShown),
-            MarketText.Units(t.Qty, spec.QtyDecimals, spec.QtyDecimals),
+            MarketText.TimeUtc(t.TimeUs),
+            MarketText.Units(t.Price, session.PriceDecimals, priceShown),
+            MarketText.Units(t.Qty, session.QtyDecimals, session.QtyDecimals),
             t.Aggressor == Aggressor.Buy,
-            (t.Meta.Flags & EventFlags.Backfill) != 0))];
+            t.Backfill))];
     }
 }
 
@@ -164,32 +175,41 @@ internal sealed record StreamRow(
 internal sealed record VenueRow(string Title, string Connection, string Clock, string Pipeline, string Journal, IReadOnlyList<StreamRow> Streams);
 
 /// <summary>
-/// Окно «Диагностика» (DATA_QUALITY.md §5): состояние каждого потока, задержка, пропуски, пересинхронизации,
-/// повторы, опоздавшие, ошибки разбора, догрузка; связь, часы, очередь, журнал. Кнопки «Сохранить эталон» и
-/// «Проверить полноту за вчера».
+/// Окно «Диагностика» (DATA_QUALITY.md §5): процесс записи (версия, «Обновить запись»), состояние каждого потока,
+/// задержка, пропуски, пересинхронизации, повторы, опоздавшие, ошибки разбора, догрузка; связь, часы, очередь, журнал.
+/// Всё — из снимка процесса записи (ADR-0014). Кнопки «Сохранить эталон» и «Проверить полноту за вчера» выполняет запись.
 /// </summary>
 internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
 {
-    private readonly MarketHost _host;
+    private readonly RecorderLink _link;
     private readonly UpdateService _updates;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private IReadOnlyList<VenueRow> _venues = [];
     private string _action = string.Empty;
+    private string? _localAction;
     private string _quality = string.Empty;
     private string _updateLine = string.Empty;
+    private string _recorderLine = string.Empty;
+    private string _recorderDetails = string.Empty;
+    private bool _recorderOk;
+    private bool _recorderOutdated;
     private bool _hasPending;
     private bool _busy;
 
-    public DiagnosticsViewModel(MarketHost host, UpdateService updates, Action restart)
+    public DiagnosticsViewModel(RecorderLink link, UpdateService updates, Action restart)
     {
-        _host = host;
+        _link = link;
         _updates = updates;
         _timer.Tick += (_, _) => Refresh();
-        SaveFixturesCommand = new AsyncRelayCommand(SaveFixturesAsync, () => !IsBusy);
-        CheckCompletenessCommand = new AsyncRelayCommand(CheckCompletenessAsync, () => !IsBusy);
+        SaveFixturesCommand = new AsyncRelayCommand(() => CommandAsync(new RecorderRequest { Op = RecorderOp.SaveFixtures }), () => !IsBusy);
+        CheckCompletenessCommand = new AsyncRelayCommand(
+            () => CommandAsync(new RecorderRequest { Op = RecorderOp.CheckCompleteness, Day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) }),
+            () => !IsBusy);
         CheckUpdatesCommand = new AsyncRelayCommand(_updates.CheckNowAsync, () => !_updates.Current.IsDeveloper);
         RestartCommand = new RelayCommand(restart);
-        VersionLine = $"Версия: {_updates.Current.Describe()} · папка: {AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)}";
+        StartRecorderCommand = new RelayCommand(StartRecorder);
+        UpdateRecorderCommand = new AsyncRelayCommand(UpdateRecorderAsync);
+        VersionLine = $"Окно: версия {_updates.Current.Describe()} · папка: {AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)}";
     }
 
     public string VersionLine { get; }
@@ -207,9 +227,39 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _hasPending, value);
     }
 
+    /// <summary>«Запись идёт: версия …, с …» или «Запись не отвечает: …».</summary>
+    public string RecorderLine
+    {
+        get => _recorderLine;
+        private set => SetProperty(ref _recorderLine, value);
+    }
+
+    public string RecorderDetails
+    {
+        get => _recorderDetails;
+        private set => SetProperty(ref _recorderDetails, value);
+    }
+
+    public bool RecorderOk
+    {
+        get => _recorderOk;
+        private set => SetProperty(ref _recorderOk, value);
+    }
+
+    /// <summary>Окно новее записи: «Обновить запись» перезапустит её на версии окна.</summary>
+    public bool RecorderOutdated
+    {
+        get => _recorderOutdated;
+        private set => SetProperty(ref _recorderOutdated, value);
+    }
+
     public AsyncRelayCommand CheckUpdatesCommand { get; }
 
     public RelayCommand RestartCommand { get; }
+
+    public RelayCommand StartRecorderCommand { get; }
+
+    public AsyncRelayCommand UpdateRecorderCommand { get; }
 
     public IReadOnlyList<VenueRow> Venues
     {
@@ -259,20 +309,50 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
 
     private void Refresh()
     {
-        var now = _host.NowUs;
-        Venues = [.. _host.Venues.Select(v => Build(v, now))];
         var state = _updates.State;
         UpdateLine = $"Обновления: {QuantumBook.Core.Updates.UpdateChannel.Describe(state.Channel)}"
                      + (state.LastCheck is { } checkedAt ? $" · проверено {checkedAt.ToLocalTime():dd.MM HH:mm}" : string.Empty)
                      + $" · {_updates.Status}";
         HasPending = _updates.PendingVersion is not null;
-        QualityText = $"Журнал качества: {_host.LogsDirectory}{Path.DirectorySeparatorChar}quality-*.jsonl · записано {MarketText.Number(_host.Quality.Written)}"
-                      + (_host.Quality.Lost > 0 ? $" · потеряно {MarketText.Number(_host.Quality.Lost)}" : string.Empty);
+
+        var snapshot = _link.Latest;
+        RecorderOk = _link.Connected && snapshot is not null;
+        if (!RecorderOk || snapshot is null)
+        {
+            RecorderLine = "Запись не отвечает" + (_link.Error is { } error ? ": " + error : string.Empty);
+            RecorderDetails = _link.LastContact is { } last
+                ? $"последний ответ {last.ToLocalTime():dd.MM HH:mm:ss}; ниже — данные на тот момент"
+                : "процесс записи не найден: нажмите «Запустить запись» или откройте программу заново";
+            RecorderOutdated = false;
+            IsBusy = false;
+            if (snapshot is null)
+            {
+                Venues = [];
+                return;
+            }
+        }
+        else
+        {
+            var started = DateTimeOffset.FromUnixTimeMilliseconds(snapshot.StartedUs / 1000).ToLocalTime();
+            RecorderLine = $"Запись идёт: версия {snapshot.Version}, с {started:dd.MM HH:mm}, процесс {snapshot.ProcessId}";
+            var current = _updates.Current;
+            RecorderOutdated = !current.IsDeveloper && snapshot.Run > 0 && snapshot.Run < current.Run;
+            RecorderDetails = (snapshot.KeepAwake ? "сон Windows во время записи запрещён" : "сон Windows разрешён")
+                              + (snapshot.StartWithWindows ? " · запускается вместе с Windows" : " · автозапуск выключен")
+                              + (RecorderOutdated ? $" · окно новее записи (сборка {current.Run} против {snapshot.Run}): «Обновить запись» даст перерыв 10–20 с" : string.Empty)
+                              + $" · {snapshot.Exe}";
+            IsBusy = snapshot.JobRunning;
+        }
+
+        ActionText = string.Join("\n", new[] { snapshot.Job, _localAction }.Where(t => !string.IsNullOrEmpty(t)));
+        Venues = [.. snapshot.Venues.Select(v => Build(v, snapshot.NowUs))];
+        QualityText = $"Журнал качества: {snapshot.LogsDirectory}{Path.DirectorySeparatorChar}quality-*.jsonl · записано {MarketText.Number(snapshot.QualityWritten)}"
+                      + (snapshot.QualityLost > 0 ? $" · потеряно {MarketText.Number(snapshot.QualityLost)}" : string.Empty);
     }
 
-    private static VenueRow Build(MarketVenue venue, long nowUs)
+    private static VenueRow Build(VenueSnapshot venue, long nowUs)
     {
-        var journal = venue.Journal.Status;
+        var journal = venue.Journal;
         var journalText = $"Журнал: {MarketText.Number(journal.Records)} записей, {Format.Megabytes(journal.BytesWritten)} МБ, очередь {MarketText.Number(journal.QueueLength)}"
                           + (journal.Lost > 0 ? $", ПОТЕРЯНО {MarketText.Number(journal.Lost)}" : ", потерь нет")
                           + (journal.LastError is { } error ? $" · ошибка: {error}" : string.Empty)
@@ -280,26 +360,25 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
                           + (journal.DeletedFiles > 0 ? $" · удалено старых дней: {journal.DeletedFiles}" : string.Empty);
         if (venue.Session is not { } session)
         {
-            return new VenueRow($"{venue.Name} · {venue.Id}", venue.Startup ?? "запуск…", string.Empty, string.Empty, journalText, []);
+            return new VenueRow($"{venue.Name} · {venue.Instrument}", venue.Startup ?? "запуск…", string.Empty, string.Empty, journalText, []);
         }
 
-        var status = session.Status;
-        var connection = "Соединения: " + string.Join(", ", status.Connections.Select(c => $"{c.Name} — {c.Status}" + (c.Reconnects > 0 ? $" (переподключений {c.Reconnects})" : string.Empty)))
-                         + $" · REST-запросов {MarketText.Number(status.RestRequests)}"
-                         + (status.LimitedUntilUs is { } until && until > nowUs ? $" · ОГРАНИЧЕНИЕ биржи ещё {MarketText.Seconds((until - nowUs) / 1e6)} с" : string.Empty)
-                         + (status.RestIssue is { } issue ? $" · последняя ошибка REST: {issue}" : string.Empty);
-        var clock = status.ClockOffsetMs is { } offset
-            ? $"Часы ПК относительно биржи: {(offset >= 0 ? "отстают на " : "спешат на ")}{MarketText.Ms(Math.Abs(offset))} мс (путь туда-обратно {MarketText.Ms(status.RoundTripMs)} мс) · спецификация: {session.SpecSource}, версия {session.Spec.SpecVersion}"
+        var connection = "Соединения: " + string.Join(", ", session.Connections.Select(c => $"{c.Name} — {c.Status}" + (c.Reconnects > 0 ? $" (переподключений {c.Reconnects})" : string.Empty)))
+                         + $" · REST-запросов {MarketText.Number(session.RestRequests)}"
+                         + (session.LimitedUntilUs is { } until && until > nowUs ? $" · ОГРАНИЧЕНИЕ биржи ещё {MarketText.Seconds((until - nowUs) / 1e6)} с" : string.Empty)
+                         + (session.RestIssue is { } issue ? $" · последняя ошибка REST: {issue}" : string.Empty);
+        var clock = session.ClockOffsetMs is { } offset
+            ? $"Часы ПК относительно биржи: {(offset >= 0 ? "отстают на " : "спешат на ")}{MarketText.Ms(Math.Abs(offset))} мс (путь туда-обратно {MarketText.Ms(session.RoundTripMs)} мс) · спецификация: {session.SpecSource}, версия {session.SpecVersion}"
             : $"Часы: ещё нет замера · спецификация: {session.SpecSource}";
-        var frame = session.Latest;
+        var frame = session.Frame;
         var pipeline = frame is null
             ? "Актор: ещё нет кадра"
-            : $"Очередь актора: {MarketText.Number(session.Runner.QueueLength)}, задержка обработки {MarketText.Ms(frame.QueueLagMs)} мс, переполнений {MarketText.Number(session.Runner.Overflows)}"
+            : $"Очередь актора: {MarketText.Number(session.QueueLength)}, задержка обработки {MarketText.Ms(frame.QueueLagMs)} мс, переполнений {MarketText.Number(session.Overflows)}"
               + (frame.ProcessingErrors > 0 ? $" · ОШИБОК ОБРАБОТКИ {frame.ProcessingErrors}: {frame.LastProcessingError}" : " · ошибок обработки нет");
         IReadOnlyList<StreamRow> streams = frame is null
             ? []
             : [.. frame.Streams.Select(s => new StreamRow(
-                $"{MarketText.Role(s.Role)} · {s.Stream.Kind}/{s.Stream.Variant}",
+                $"{MarketText.Role(s.Role)} · {s.Kind}/{s.Variant}",
                 MarketText.State(s.State) + (s.Connected ? string.Empty : " (нет соединения)"),
                 MarketText.Dot(s.State),
                 s.FramesPerSecond.ToString("0.0", Format.Russian),
@@ -312,62 +391,32 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
                 MarketText.Number(s.Backfilled),
                 MarketText.Age(frame.NowUs, s.LastEventTimeUs),
                 s.Reason ?? string.Empty))];
-        return new VenueRow($"{venue.Name} · {venue.Id}", connection, clock, pipeline, journalText, streams);
+        return new VenueRow($"{venue.Name} · {venue.Instrument}", connection, clock, pipeline, journalText, streams);
     }
 
-    private async Task SaveFixturesAsync()
+    private async Task CommandAsync(RecorderRequest request)
     {
-        IsBusy = true;
-        ActionText = "Сохраняю эталоны за последние 30 секунд…";
-        try
-        {
-            var (directory, files) = await _host.SaveFixturesAsync();
-            var saved = files.Where(f => f.Frames > 0).ToList();
-            var lines = files.Select(f => f.Frames > 0
-                ? $"{f.Name}: {MarketText.Number(f.Frames)} кадров, {MarketText.Number(f.InputBytes / 1024)} КБ" + (f.Truncated ? " (обрезано до 1 МБ)" : string.Empty)
-                : $"{f.Name}: {f.Problem}");
-            ActionText = saved.Count == 0
-                ? "Эталоны не сохранены: " + string.Join("; ", lines)
-                : $"Эталоны сохранены в {directory}\n" + string.Join("\n", lines);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            ActionText = "Не удалось сохранить эталоны: " + exception.Message;
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        var response = await _link.CommandAsync(request);
+        _localAction = response.Ok ? null : "Запись не выполнила команду: " + response.Error;
+        Refresh();
     }
 
-    private async Task CheckCompletenessAsync()
+    private void StartRecorder()
     {
-        IsBusy = true;
-        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1);
-        ActionText = $"Проверяю полноту за {day:yyyy-MM-dd} (UTC)…";
-        var progress = new Progress<string>(message => ActionText = $"Полнота за {day:yyyy-MM-dd}: {message}");
-        try
-        {
-            var results = await _host.CheckCompletenessAsync(day, progress);
-            var lines = results.Select(r => r.Run switch
-            {
-                null => $"{r.Venue.Name}: {r.Problem}",
-                { Result: { } result, ReportPath: { } path } =>
-                    $"{r.Venue.Name}: за день {result.DayPercent.ToString("0.000", Format.Russian)} %"
-                    + (result.RecordingPercent is { } p ? $", пока шла запись {p.ToString("0.000", Format.Russian)} %" : string.Empty)
-                    + $" · нет у нас {MarketText.Number(result.Missing)} из {MarketText.Number(result.ArchiveTrades)} · отчёт: {path}",
-                { Fetch: var fetch } => $"{r.Venue.Name}: {fetch.Message}",
-            });
-            ActionText = string.Join("\n", lines);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
-        {
-            ActionText = "Проверка полноты не удалась: " + exception.Message;
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        var problem = RecorderProcess.EnsureRunning();
+        _localAction = problem is null ? "Запись запускается…" : "Запись не запустилась: " + problem;
+        Refresh();
+    }
+
+    private async Task UpdateRecorderAsync()
+    {
+        var exe = Environment.ProcessPath;
+        if (exe is null) return;
+        var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.Restart, Exe = exe });
+        _localAction = response.Ok
+            ? "Запись перезапускается на версии окна: перерыв 10–20 секунд виден в журнале качества."
+            : "Запись не обновлена: " + response.Error;
+        Refresh();
     }
 
     public void Dispose() => _timer.Stop();

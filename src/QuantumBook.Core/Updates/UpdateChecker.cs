@@ -56,7 +56,9 @@ public sealed class UpdateChecker(HttpClient http, string appDirectory, BuildInf
                 message = $"сборка {candidate.Run} установлена — запустится при следующем запуске";
             }
 
-            Installer.Prune(3, runningDirectory, state.PendingExe is { } pendingExe ? Path.GetDirectoryName(pendingExe) : null);
+            // Папку версии, которая сейчас пишет рынок (процесс записи, ADR-0014), не удаляем.
+            var recorder = RecorderInfo.Read(appDirectory) is { } info ? Path.GetDirectoryName(info.Exe) : null;
+            Installer.Prune(3, runningDirectory, state.PendingExe is { } pendingExe ? Path.GetDirectoryName(pendingExe) : null, recorder);
             state.Write(appDirectory);
             return new UpdateCheckResult(state, message, candidate);
         }

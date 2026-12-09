@@ -11,10 +11,10 @@ using QuantumBook.MarketData.Serialization;
 using QuantumBook.Storage.Fixtures;
 using QuantumBook.Storage.RawJournal;
 
-namespace QuantumBook.App.Services;
+namespace QuantumBook.Recorder;
 
 /// <summary>Один инструмент вживую: журнал пишется сразу, сессия появляется, когда загружена спецификация.</summary>
-internal sealed class MarketVenue(InstrumentId id, RawJournalWriter journal)
+public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal)
 {
     private VenueSession? _session;
     private string? _startup = "загрузка спецификации инструмента…";
@@ -44,10 +44,11 @@ internal sealed class MarketVenue(InstrumentId id, RawJournalWriter journal)
 }
 
 /// <summary>
-/// Живой сбор: Binance и Bybit BTCUSDT perpetual. Работает с запуска приложения (ещё до входа, этап 4А) до выхода;
-/// блокировка экрана и закрытие окна в значок у часов сбор не останавливают. Пишет сырой журнал и журнал качества, отдаёт окнам только кадры.
+/// Живой сбор: Binance и Bybit BTCUSDT perpetual. Живёт в процессе записи (ADR-0014) с его запуска до остановки;
+/// окно, блокировка экрана и вход на сбор не влияют. Пишет сырой журнал и журнал качества; окну отдаёт только
+/// снимок состояния (<see cref="SnapshotBuilder"/>).
 /// </summary>
-internal sealed class MarketHost : IAsyncDisposable
+public sealed class MarketHost : IAsyncDisposable
 {
     public static readonly InstrumentId[] Instruments =
     [
@@ -63,12 +64,15 @@ internal sealed class MarketHost : IAsyncDisposable
     private readonly QualityLog _quality;
     private readonly CancellationTokenSource _stop = new();
     private readonly List<Task> _starting = [];
+    private readonly string _userAgent;
 
-    public MarketHost(string dataRoot, string logsDirectory)
+    /// <param name="version">Версия программы для заголовка User-Agent запросов к биржам (например <c>0.4.12</c>).</param>
+    public MarketHost(string dataRoot, string logsDirectory, string version)
     {
         _dataRoot = dataRoot;
         _logs = logsDirectory;
-        _rest = new HttpRestTransport(_clock, "QuantumBook/" + Format.Version.TrimStart('v'));
+        _userAgent = "QuantumBook/" + version;
+        _rest = new HttpRestTransport(_clock, _userAgent);
         _quality = new QualityLog(logsDirectory, dataRoot);
         Venues = [.. Instruments.Select(id => new MarketVenue(id, new RawJournalWriter(dataRoot, id)))];
     }
@@ -153,7 +157,7 @@ internal sealed class MarketHost : IAsyncDisposable
     public async Task<IReadOnlyList<(MarketVenue Venue, CompletenessRun? Run, string? Problem)>> CheckCompletenessAsync(DateOnly day, IProgress<string>? progress)
     {
         var results = new List<(MarketVenue, CompletenessRun?, string?)>();
-        using var downloader = new ArchiveDownloader(userAgent: "QuantumBook/" + Format.Version.TrimStart('v'));
+        using var downloader = new ArchiveDownloader(userAgent: _userAgent);
         foreach (var venue in Venues)
         {
             var spec = venue.Session?.Spec ?? InstrumentLoader.ReadCache(_dataRoot, venue.Id);
@@ -207,7 +211,7 @@ internal sealed class MarketHost : IAsyncDisposable
 /// Журнал качества <c>logs\quality-yyyyMMdd.jsonl</c>: каждая отметка качества (пропуск, пересинхронизация,
 /// устаревание, обрыв) одной строкой канонического JSON. Пишет отдельный поток; актор только кладёт в очередь.
 /// </summary>
-internal sealed class QualityLog : ICanonicalSink, IInstrumentCatalog, IAsyncDisposable
+public sealed class QualityLog : ICanonicalSink, IInstrumentCatalog, IAsyncDisposable
 {
     private readonly string _directory;
     private readonly string _dataRoot;

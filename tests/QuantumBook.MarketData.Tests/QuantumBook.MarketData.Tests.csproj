@@ -17,6 +17,7 @@
     <ProjectReference Include="..\..\src\QuantumBook.Exchanges\QuantumBook.Exchanges.csproj" />
     <ProjectReference Include="..\..\src\QuantumBook.Core\QuantumBook.Core.csproj" />
     <ProjectReference Include="..\..\src\QuantumBook.Storage\QuantumBook.Storage.csproj" />
+    <ProjectReference Include="..\..\src\QuantumBook.Recorder\QuantumBook.Recorder.csproj" />
   </ItemGroup>
   <ItemGroup>
     <!-- Синтетические эталоны декодеров (сырые кадры по форматам из документации бирж) и примеры JSON Schema -->

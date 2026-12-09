@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Процесс записи рынка (этап 4А, ADR-0014): живые соединения, сырой журнал, журнал качества, канал к окну
+       (именованный канал Windows) и снимок состояния для окна. Без интерфейса: окно — отдельный процесс. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>QuantumBook.Recorder</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\QuantumBook.Core\QuantumBook.Core.csproj" />
+    <ProjectReference Include="..\QuantumBook.MarketData\QuantumBook.MarketData.csproj" />
+    <ProjectReference Include="..\QuantumBook.Exchanges\QuantumBook.Exchanges.csproj" />
+    <ProjectReference Include="..\QuantumBook.Storage\QuantumBook.Storage.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="QuantumBook.MarketData.Tests" />
+  </ItemGroup>
+</Project>

@@ -17,7 +17,28 @@ internal static class Program
         // Перезапуск на новую версию: ждём, пока старая копия допишет журнал и закроется.
         UpdateCommands.WaitForExit(args);
 
-        // Только один экземпляр: повторный запуск выводит на передний план уже открытое окно.
+        // Процесс записи (ADR-0014): без окон, значок у часов. Вторая копия записи сразу завершается.
+        // «--autostart» — автозапуск сборок PR #9: он тоже означает запись, без окна.
+        if (args.Contains(RecorderFlow.Argument) || args.Contains(RecorderFlow.LegacyAutostartArgument))
+        {
+            using var recorder = SingleInstance.TryAcquireRecorder();
+            if (recorder is null)
+            {
+                return 0;
+            }
+
+            QuantumBookApp.Role = AppRole.Recorder;
+            try
+            {
+                return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args, Avalonia.Controls.ShutdownMode.OnExplicitShutdown);
+            }
+            finally
+            {
+                recorder.ReleaseMutex();
+            }
+        }
+
+        // Окно: только один экземпляр, повторный запуск выводит на передний план уже открытое окно.
         using var instance = SingleInstance.TryAcquire();
         if (instance is null)
         {

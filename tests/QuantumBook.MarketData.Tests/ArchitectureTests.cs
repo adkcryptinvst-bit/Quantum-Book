@@ -6,7 +6,8 @@ namespace QuantumBook.MarketData.Tests;
 
 /// <summary>
 /// Границы сборок (SYSTEM_ARCHITECTURE.md §4): ядро данных не знает ни бирж, ни хранилища, ни интерфейса; адаптеры
-/// бирж не знают хранилища и интерфейса; хранилище не знает бирж и сети. Новые сборки (Analytics, Chart, AI)
+/// бирж не знают хранилища и интерфейса; хранилище не знает бирж и сети;
+/// процесс записи (ADR-0014) не знает интерфейса. Новые сборки (Analytics, Chart, AI)
 /// добавляются в таблицу в своём этапе.
 /// </summary>
 public sealed class ArchitectureTests
@@ -17,6 +18,7 @@ public sealed class ArchitectureTests
         ["QuantumBook.MarketData"] = ["QuantumBook.Exchanges", "QuantumBook.Storage", "QuantumBook.App", "Avalonia", "System.Net.Http", "System.Net.WebSockets"],
         ["QuantumBook.Exchanges"] = ["QuantumBook.Storage", "QuantumBook.App", "Avalonia"],
         ["QuantumBook.Storage"] = ["QuantumBook.Exchanges", "QuantumBook.App", "Avalonia", "System.Net.Http", "System.Net.WebSockets"],
+        ["QuantumBook.Recorder"] = ["QuantumBook.App", "Avalonia"],
     };
 
     private static Assembly Load(string name) => name switch
@@ -25,6 +27,7 @@ public sealed class ArchitectureTests
         "QuantumBook.MarketData" => typeof(BookFeed).Assembly,
         "QuantumBook.Exchanges" => typeof(ExchangeStreams).Assembly,
         "QuantumBook.Storage" => typeof(QuantumBook.Storage.RawJournal.RawJournalWriter).Assembly,
+        "QuantumBook.Recorder" => typeof(QuantumBook.Recorder.RecorderProtocol).Assembly,
         _ => throw new ArgumentOutOfRangeException(nameof(name)),
     };
 

@@ -241,7 +241,7 @@ public sealed class UpdateTests
     }
 
     /// <summary>Поддельный GitHub: отдаёт файлы по точному адресу, остальное — 404.</summary>
-    private sealed class FakeGitHub : HttpMessageHandler
+    internal sealed class FakeGitHub : HttpMessageHandler
     {
         public Dictionary<string, byte[]> Files { get; } = new(StringComparer.Ordinal);
         public List<string> Requests { get; } = [];

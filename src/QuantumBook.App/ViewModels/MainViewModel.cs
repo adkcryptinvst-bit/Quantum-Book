@@ -4,10 +4,12 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using QuantumBook.App.Services;
 using QuantumBook.Core.Profile;
+using QuantumBook.MarketData.Instruments;
+using QuantumBook.Recorder;
 
 namespace QuantumBook.App.ViewModels;
 
-/// <summary>Главное окно: ленты сделок этапа 2Б, «Диагностика», статус-строка, блокировка, смена пароля.</summary>
+/// <summary>Главное окно: ленты сделок (из процесса записи, ADR-0014), «Диагностика», статус-строка, блокировка, смена пароля.</summary>
 internal sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
@@ -19,12 +21,12 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     private readonly UpdateService _updates;
     private string _update = string.Empty;
 
-    public MainViewModel(OwnerProfile profile, AppSettings settings, MarketHost market, UpdateService updates, Action lockNow, Action changePassword, Action openDiagnostics, Action restart)
+    public MainViewModel(OwnerProfile profile, AppSettings settings, RecorderLink recorder, UpdateService updates, Action lockNow, Action changePassword, Action openDiagnostics, Action restart)
     {
         _settings = settings;
         _updates = updates;
         RestartCommand = new RelayCommand(restart);
-        Tapes = [.. market.Venues.Select(v => new TapeViewModel(v))];
+        Tapes = [.. MarketHost.Instruments.Select(id => new TapeViewModel(recorder, id.ToString(), $"{VenueName(id.Venue)} · {id.Symbol} perp"))];
         DiagnosticsCommand = new RelayCommand(openDiagnostics);
         _tapeTimer.Tick += (_, _) =>
         {
@@ -36,6 +38,13 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         ChangePasswordCommand = new RelayCommand(changePassword);
         _timer.Tick += async (_, _) => await RefreshAsync();
     }
+
+    private static string VenueName(Venue venue) => venue switch
+    {
+        Venue.Binance => "Binance",
+        Venue.Bybit => "Bybit",
+        _ => venue.ToString(),
+    };
 
     public string ProfileName { get; }
     public string VersionText => "Quantum Book " + _version;

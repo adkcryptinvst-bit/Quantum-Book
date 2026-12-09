@@ -11,7 +11,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $repo "src\QuantumBook.App\QuantumBook.App.csproj"
 
 if (Get-Process -Name "QuantumBook" -ErrorAction SilentlyContinue) {
-    Write-Host "Quantum Book сейчас запущен. Закройте его и запустите скрипт ещё раз." -ForegroundColor Yellow
+    Write-Host "Quantum Book сейчас запущен. Закройте окно, остановите запись (значок у часов, «Остановить запись») и запустите скрипт ещё раз." -ForegroundColor Yellow
     exit 1
 }
 
