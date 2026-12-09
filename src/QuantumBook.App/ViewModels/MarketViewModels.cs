@@ -358,6 +358,13 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
                           + (journal.LastError is { } error ? $" · ошибка: {error}" : string.Empty)
                           + (journal.Recovered is { } recovered ? $" · восстановлен: {recovered}" : string.Empty)
                           + (journal.DeletedFiles > 0 ? $" · удалено старых дней: {journal.DeletedFiles}" : string.Empty);
+        if (venue.Store is { } store)
+        {
+            journalText += $"\nХранилище: {MarketText.Number(store.Records)} записей, {Format.Megabytes(store.BytesWritten)} МБ, очередь {MarketText.Number(store.QueueLength)}, открыто файлов {store.OpenFiles}"
+                           + (store.Lost > 0 ? $", ПОТЕРЯНО {MarketText.Number(store.Lost)}" : ", потерь нет")
+                           + (store.LastError is { } storeError ? $" · ошибка: {storeError}" : string.Empty)
+                           + (store.Recovered is { } storeRecovered ? $" · восстановлен: {storeRecovered}" : string.Empty);
+        }
         if (venue.Session is not { } session)
         {
             return new VenueRow($"{venue.Name} · {venue.Instrument}", venue.Startup ?? "запуск…", string.Empty, string.Empty, journalText, []);

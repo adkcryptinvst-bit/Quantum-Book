@@ -7,6 +7,7 @@ using QuantumBook.Exchanges.Live;
 using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Pipeline;
 using QuantumBook.Storage.RawJournal;
+using QuantumBook.Storage.Segments;
 
 namespace QuantumBook.Recorder;
 
@@ -156,7 +157,7 @@ public sealed record RecorderSnapshot
     public required IReadOnlyList<VenueSnapshot> Venues { get; init; }
 }
 
-public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session);
+public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null);
 
 public sealed record SessionSnapshot(
     string SpecSource,

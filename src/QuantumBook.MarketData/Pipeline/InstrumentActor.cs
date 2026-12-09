@@ -30,6 +30,9 @@ public sealed record InstrumentActorOptions
 
     public BookFeedOptions Book { get; init; } = new();
     public TradeFeedOptions Trades { get; init; } = new();
+
+    /// <summary>Кто слушает применённые изменения стакана (хранилище, этап 4А); <see langword="null"/> — никто.</summary>
+    public IBookListenerFactory? BookListeners { get; init; }
 }
 
 /// <summary>
@@ -396,7 +399,10 @@ public sealed class InstrumentActor
             {
                 case StreamRole.Book:
                     var rule = binding.BookRule ?? throw new ArgumentException($"у потока стакана {binding.Key} нет правила синхронизации", nameof(binding));
-                    Book = new BookFeed(binding.Key, owner.Spec.SpecVersion, rule, this, owner._options.Book);
+                    BookFeed? feed = null;
+                    var listener = owner._options.BookListeners?.CreateBookListener(binding.Key, () => feed!.Book);
+                    feed = new BookFeed(binding.Key, owner.Spec.SpecVersion, rule, this, owner._options.Book, listener);
+                    Book = feed;
                     break;
                 case StreamRole.Trades:
                     Trades = new TradeFeed(binding.Key, owner.Spec.SpecVersion, binding.TradeMode, this, owner._options.Trades);

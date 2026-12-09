@@ -80,6 +80,15 @@ public interface IBookChangeListener
     void OnBookReset(long epoch, in EventMeta meta);
 }
 
+/// <summary>
+/// Создаёт наблюдателя изменений для книги потока (хранилище пишет применённые изменения и контрольные снимки).
+/// <paramref name="book"/> отдаёт текущую книгу; вызывается только из потока актора.
+/// </summary>
+public interface IBookListenerFactory
+{
+    IBookChangeListener? CreateBookListener(StreamKey stream, Func<L2Book> book);
+}
+
 public sealed record BookFeedOptions
 {
     /// <summary>Сколько изменений держать, пока нет снимка. Переполнение — видимый пропуск и новая синхронизация.</summary>
