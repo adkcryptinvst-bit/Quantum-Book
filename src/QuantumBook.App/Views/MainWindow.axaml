@@ -28,15 +28,18 @@
   <DockPanel>
     <Border DockPanel.Dock="Bottom" Height="30" Background="{StaticResource QbSurface}"
             BorderBrush="{StaticResource QbLine}" BorderThickness="0,1,0,0" Padding="12,0">
-      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto,Auto">
+      <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto,Auto,Auto,Auto">
         <TextBlock Classes="muted" VerticalAlignment="Center" Text="{Binding VersionText}" />
-        <TextBlock Grid.Column="1" Classes="muted" Margin="16,0" VerticalAlignment="Center" Text="{Binding DataPath}" TextTrimming="CharacterEllipsis" />
-        <TextBlock Grid.Column="2" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding DiskText}" />
-        <TextBlock Grid.Column="3" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding MemoryText}" />
-        <TextBlock Grid.Column="4" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding AutoLockText}" />
-        <Button Grid.Column="5" Classes="link" Margin="0,0,16,0" Content="Диагностика · Ctrl+Shift+D" Command="{Binding DiagnosticsCommand}" />
-        <Button Grid.Column="6" Classes="link" Margin="0,0,16,0" Content="Сменить пароль…" Command="{Binding ChangePasswordCommand}" />
-        <Button Grid.Column="7" Classes="link" Content="Заблокировать · Ctrl+Shift+L" Command="{Binding LockCommand}" />
+        <Button Grid.Column="1" Classes="link" Margin="12,0,0,0" IsVisible="{Binding HasUpdate}" Content="{Binding UpdateText}"
+                ToolTip.Tip="Новая сборка уже скачана в C:\Quantum Book\app\versions. Перезапуск займёт несколько секунд; пропуск записи будет виден в журнале качества."
+                Command="{Binding RestartCommand}" />
+        <TextBlock Grid.Column="2" Classes="muted" Margin="16,0" VerticalAlignment="Center" Text="{Binding DataPath}" TextTrimming="CharacterEllipsis" />
+        <TextBlock Grid.Column="3" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding DiskText}" />
+        <TextBlock Grid.Column="4" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding MemoryText}" />
+        <TextBlock Grid.Column="5" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding AutoLockText}" />
+        <Button Grid.Column="6" Classes="link" Margin="0,0,16,0" Content="Диагностика · Ctrl+Shift+D" Command="{Binding DiagnosticsCommand}" />
+        <Button Grid.Column="7" Classes="link" Margin="0,0,16,0" Content="Сменить пароль…" Command="{Binding ChangePasswordCommand}" />
+        <Button Grid.Column="8" Classes="link" Content="Заблокировать · Ctrl+Shift+L" Command="{Binding LockCommand}" />
       </Grid>
     </Border>
 

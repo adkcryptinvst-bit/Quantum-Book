@@ -16,10 +16,14 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     private string _memory = string.Empty;
     private string _disk = string.Empty;
     private readonly string _version = Format.Version;
+    private readonly UpdateService _updates;
+    private string _update = string.Empty;
 
-    public MainViewModel(OwnerProfile profile, AppSettings settings, MarketHost market, Action lockNow, Action changePassword, Action openDiagnostics)
+    public MainViewModel(OwnerProfile profile, AppSettings settings, MarketHost market, UpdateService updates, Action lockNow, Action changePassword, Action openDiagnostics, Action restart)
     {
         _settings = settings;
+        _updates = updates;
+        RestartCommand = new RelayCommand(restart);
         Tapes = [.. market.Venues.Select(v => new TapeViewModel(v))];
         DiagnosticsCommand = new RelayCommand(openDiagnostics);
         _tapeTimer.Tick += (_, _) =>
@@ -40,6 +44,19 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand LockCommand { get; }
     public RelayCommand ChangePasswordCommand { get; }
     public RelayCommand DiagnosticsCommand { get; }
+    public RelayCommand RestartCommand { get; }
+
+    /// <summary>«Новая версия 0.4.61 готова — перезапустить» или пусто.</summary>
+    public string UpdateText
+    {
+        get => _update;
+        private set
+        {
+            if (SetProperty(ref _update, value)) OnPropertyChanged(nameof(HasUpdate));
+        }
+    }
+
+    public bool HasUpdate => UpdateText.Length > 0;
     public IReadOnlyList<TapeViewModel> Tapes { get; }
 
     public string MemoryText
@@ -63,6 +80,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task RefreshAsync()
     {
+        UpdateText = _updates.PendingVersion is { } version ? $"Новая версия {version} готова — перезапустить" : string.Empty;
         using var process = Process.GetCurrentProcess();
         MemoryText = $"Память: {process.WorkingSet64 / 1024 / 1024} МБ";
         var disk = await DiskUsage.MeasureAsync(_settings.DataPath);

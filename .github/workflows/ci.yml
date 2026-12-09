@@ -17,9 +17,14 @@ jobs:
   build:
     name: Сборка, тесты, публикация (Windows)
     runs-on: windows-latest
+    permissions:
+      # Выпуски сборок (этап 4.0): приложение на ПК ADK скачивает их само, без ручного скачивания архива.
+      contents: write
     env:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
+      # Версия сборки = база этапа + номер запуска CI (растёт монотонно и у PR, и у main).
+      QB_VERSION_BASE: '0.4'
     steps:
       - uses: actions/checkout@v7
 
@@ -68,11 +73,96 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      - name: Сведения о сборке (версия, канал, коммит)
+        id: info
+        shell: pwsh
+        run: |
+          $run = '${{ github.run_number }}'
+          if ('${{ github.event_name }}' -eq 'pull_request') {
+            $channel = 'pr${{ github.event.pull_request.number }}'
+            $commit = '${{ github.event.pull_request.head.sha }}'
+          } else {
+            $channel = 'main'
+            $commit = '${{ github.sha }}'
+          }
+          $version = "$env:QB_VERSION_BASE.$run"
+          "run=$run" >> $env:GITHUB_OUTPUT
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=build-$run-$channel" >> $env:GITHUB_OUTPUT
+
       - name: Публикация приложения (win-x64)
-        run: dotnet publish src/QuantumBook.App/QuantumBook.App.csproj -c Release -r win-x64 --self-contained -o publish/QuantumBook
+        shell: pwsh
+        run: |
+          dotnet publish src/QuantumBook.App/QuantumBook.App.csproj -c Release -r win-x64 --self-contained -o publish/QuantumBook `
+            -p:Version=${{ steps.info.outputs.version }} -p:SourceRevisionId=${{ steps.info.outputs.commit }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # build.json: по нему приложение знает свой номер и канал и ищет обновления (без него — сборка разработчика).
+          [ordered]@{
+            run = [int]'${{ steps.info.outputs.run }}'
+            channel = '${{ steps.info.outputs.channel }}'
+            version = '${{ steps.info.outputs.version }}'
+            commit = '${{ steps.info.outputs.commit }}'
+          } | ConvertTo-Json | Set-Content -Path publish/QuantumBook/build.json -Encoding utf8NoBOM
 
       - uses: actions/upload-artifact@v7
         with:
           name: QuantumBook-win-x64
           path: publish/QuantumBook
           retention-days: 14
+
+      - name: Выпуск сборки для автообновления
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.info.outputs.tag }}'
+          $zip = 'QuantumBook-win-x64.zip'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path 'publish/QuantumBook').Path, (Join-Path $PWD $zip), 'Optimal', $false)
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$zip.sha256" -Value "$hash  $zip" -Encoding ascii -NoNewline
+          if ('${{ steps.info.outputs.channel }}' -eq 'main') {
+            $title = 'Сборка ${{ steps.info.outputs.version }}'
+            $kind = @()
+          } else {
+            $title = 'Тестовая сборка ${{ steps.info.outputs.version }} (PR #${{ github.event.pull_request.number }})'
+            $kind = @('--prerelease')
+          }
+          $notes = "Коммит ${{ steps.info.outputs.commit }}. Установка: приложение скачивает сборку само; вручную — update.ps1 -Channel ${{ steps.info.outputs.channel }}. SHA-256: $hash"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip "$zip.sha256" scripts/update.ps1 --clobber
+          } else {
+            gh release create $tag $zip "$zip.sha256" scripts/update.ps1 --target '${{ steps.info.outputs.commit }}' --title $title --notes $notes @kind
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "Выпуск: https://github.com/${{ github.repository }}/releases/tag/$tag" | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Уборка старых выпусков (main — 10 последних, PR — 3, закрытые PR — ни одного)
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $all = gh release list --limit 300 --json tagName | ConvertFrom-Json
+          $builds = foreach ($r in $all) {
+            if ($r.tagName -match '^build-([0-9]+)-(main|pr([0-9]+))$') {
+              [pscustomobject]@{ Tag = $r.tagName; Run = [int]$Matches[1]; Channel = $Matches[2]; Pr = $Matches[3] }
+            }
+          }
+          foreach ($group in ($builds | Group-Object Channel)) {
+            $keep = if ($group.Name -eq 'main') { 10 } else { 3 }
+            if ($group.Name -ne 'main') {
+              $state = gh api "repos/${{ github.repository }}/pulls/$($group.Group[0].Pr)" --jq .state 2>$null
+              if ($state -eq 'closed') { $keep = 0 }
+            }
+            $old = $group.Group | Sort-Object Run -Descending | Select-Object -Skip $keep
+            foreach ($b in $old) {
+              gh release delete $b.Tag --yes --cleanup-tag 2>$null
+              Write-Host "удалён выпуск $($b.Tag)"
+            }
+          }
+          exit 0

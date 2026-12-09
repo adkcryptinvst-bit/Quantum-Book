@@ -25,6 +25,9 @@ internal static class Format
         { } m => string.Create(Russian, $"{m} мин"),
     };
 
+    /// <summary>Версия из <c>build.json</c> сборки CI; у сборки разработчика — версия сборки .NET.</summary>
     public static string Version =>
-        typeof(Format).Assembly.GetName().Version is { } v ? string.Create(Russian, $"v{v.Major}.{v.Minor}.{v.Build}") : "v?";
+        QuantumBook.Core.Updates.BuildInfo.Read(AppContext.BaseDirectory) is { } build
+            ? "v" + build.Version
+            : typeof(Format).Assembly.GetName().Version is { } v ? string.Create(Russian, $"v{v.Major}.{v.Minor}.{v.Build} (разработка)") : "v?";
 }
