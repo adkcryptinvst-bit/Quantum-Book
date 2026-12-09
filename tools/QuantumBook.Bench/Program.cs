@@ -10,6 +10,7 @@ using QuantumBook.MarketData.Instruments;
 using QuantumBook.MarketData.OrderBook;
 using QuantumBook.MarketData.Pipeline;
 using QuantumBook.MarketData.Trades;
+using QuantumBook.Storage.RawJournal;
 
 namespace QuantumBook.Bench;
 
@@ -66,7 +67,11 @@ internal static class Program
         var frame50 = PerCall(20_000, () => feed.CreateFrame(50));
         var frame1000 = PerCall(2_000, () => feed.CreateFrame(1000));
 
-        var correct = feed.State == BookState.Live
+        var journal = Journal(data);
+
+        var correct = journal.Read == data.Frames.Count
+            && journal.Lost == 0
+            && feed.State == BookState.Live
             && feed.Counters.Resyncs == 0
             && last.Trades.Counters.GapsOpened == 0
             && last.Trades.Counters.Accepted == data.Trades
@@ -74,7 +79,7 @@ internal static class Program
 
         var rate = units / full.TotalSeconds;
         var sb = new StringBuilder();
-        sb.AppendLine("## Замер ядра данных (этап 2А)");
+        sb.AppendLine("## Замер ядра данных и сырого журнала (этапы 2А–2Б)");
         sb.AppendLine();
         sb.AppendLine(inv, $"Машина: {RuntimeInformation.OSDescription}, {Cpu()}, потоков: {Environment.ProcessorCount}, .NET {Environment.Version}.");
         sb.AppendLine(inv, $"Поток: синтетический Binance perp BTCUSDT — {data.DeltaFrames:N0} кадров стакана (в среднем {(double)data.LevelChanges / data.DeltaFrames:0.0} изменения уровня), {data.Trades:N0} сделок, стакан ≈ 1000 уровней на сторону; {data.Bytes / 1048576.0:0.0} МБ JSON. Медиана из {Runs} прогонов после прогрева.");
@@ -91,14 +96,41 @@ internal static class Program
         sb.AppendLine(inv, $"| Кадр стакана для экрана, 1000 уровней | {frame1000:0.0} мкс | часть бюджета кадра 8 мс | {(frame1000 < 1000 ? "✅" : "❌")} |");
         sb.AppendLine(inv, $"| Выделение памяти на кадр биржи | {bytesPerFrame:N0} байт; сборок gen0 за прогон: {gcCount} | снижать (TECHNICAL_DEBT TD13) | |");
         sb.AppendLine(inv, $"| Правильность: книга Live, пересинхронизаций {feed.Counters.Resyncs}, разрывов сделок {last.Trades.Counters.GapsOpened}, сделок принято {last.Trades.Counters.Accepted:N0} из {data.Trades:N0} | {(correct ? "верно" : "ОШИБКА")} | без потерь | {(correct ? "✅" : "❌")} |");
+        sb.AppendLine(inv, $"| Сырой журнал: запись (кадров в секунду, с zstd и CRC) | {data.Frames.Count / journal.Elapsed.TotalSeconds:N0} /с | быстрее прихода кадров | {(data.Frames.Count / journal.Elapsed.TotalSeconds > 10_000 ? "✅" : "❌")} |");
+        sb.AppendLine(inv, $"| Сырой журнал: {data.Bytes / 1048576.0:0.0} МБ JSON → {journal.Bytes / 1048576.0:0.00} МБ на диске | в {(double)data.Bytes / journal.Bytes:0.0} раза меньше | — | |");
+        sb.AppendLine(inv, $"| Сырой журнал: прочитано обратно с проверкой CRC | {journal.Read:N0} из {data.Frames.Count:N0}, потерь {journal.Lost} | без потерь | {(journal.Read == data.Frames.Count && journal.Lost == 0 ? "✅" : "❌")} |");
         sb.AppendLine();
         sb.AppendLine("Замер в CI идёт на общей виртуальной машине GitHub и шумит; цель проверяется на ПК ADK в этапе 2Б на живом рынке.");
+        sb.AppendLine("Сжатие журнала здесь — на синтетических кадрах; настоящее (для бюджета диска, DATABASE_DESIGN.md §4.2) — по записи на ПК ADK.");
 
         var report = sb.ToString();
         Console.Write(report);
         Directory.CreateDirectory(reportDir);
         File.WriteAllText(Path.Combine(reportDir, "bench-report.md"), report, new UTF8Encoding(false));
         return correct ? 0 : 1;
+    }
+
+    /// <summary>Сырой журнал: все кадры потока → файл *.qraw, затем чтение обратно с проверкой CRC.</summary>
+    private static (TimeSpan Elapsed, long Bytes, long Read, long Lost) Journal(SyntheticStream data)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "qb-bench-journal-" + Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+        try
+        {
+            var options = new RawJournalOptions { QueueCapacity = data.Frames.Count + 16, KeepDays = 100_000 };
+            var watch = Stopwatch.StartNew();
+            var writer = new RawJournalWriter(root, data.Spec.Id, options: options);
+            foreach (var frame in data.Frames) writer.Write(frame);
+            writer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            watch.Stop();
+            var files = RawJournalReader.Files(root, data.Spec.Id);
+            var bytes = files.Sum(f => new FileInfo(f.Path).Length);
+            var read = files.Sum(f => (long)RawJournalReader.Read(f.Path).Count());
+            return (watch.Elapsed, bytes, read, writer.Status.Lost);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
     }
 
     private static string Cpu()
