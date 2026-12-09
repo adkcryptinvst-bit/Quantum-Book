@@ -21,7 +21,7 @@
 | История OI REST `/v5/market/open-interest` | ✅ | интервалы 5min…1d, до 200 за запрос, курсор; глубина — до запуска символа |
 | История funding REST | ✅ | `/v5/market/funding/history` |
 | Свечи REST `/v5/market/kline` | ✅ | до 1 000 за запрос (проверено в v1) |
-| История стакана (L2 за прошлые дни) | ❓ | дневные архивы глубиной 500 (снимок + изменения): `quote-saver.bycsi.com/orderbook/linear/{S}/{дата}_{S}_ob500.data.zip` (пример `XRPUSDT` 2024-12-01 ≈ 377 МБ — по [NautilusTrader](https://nautilustrader.io/docs/latest/tutorials/backtest_orderbook_bybit/)); с какой даты и какой глубины после отключения WS 500 (2025-09-11) — проверить на ПК (этап 4Б) |
+| История стакана (L2 за прошлые дни) | ✅ | дневные архивы (снимок + изменения): `quote-saver.bycsi.com/orderbook/linear/{S}/{дата}_{S}_ob{N}.data.zip`. Проба с ПК ADK 2026-12-09 для BTCUSDT: 2026-12-08 — только `ob200` (303 МБ), 2025-06-01 и 2024-01-01 — `ob500` (≈ 210 МБ), 2023-06-01 — `ob500` (104 МБ), 2023-01-01 — нет. Формат строк — разобрать в 4Б (по [NautilusTrader](https://nautilustrader.io/docs/latest/tutorials/backtest_orderbook_bybit/)) |
 | MBO (заявки по одной) | ❌ | только агрегат по цене |
 
 ## 2. Binance
@@ -56,7 +56,7 @@
 |---|---|---|
 | Kraken spot | WebSocket v2 `level3` — отдельные заявки (add/modify/delete), глубина 10/100/1000 | **нужен токен API** |
 | Coinbase Exchange | `full` и `level3` | **нужна аутентификация** (без ключа — только `matches` и `level2_batch`) |
-| **Kraken Futures** | История API `GET /api/history/v3/market/{tradeable}/orders` — события заявок (выставлена, изменена, снята; номер заявки, сторона, цена, объём) и `…/executions` — сделки с заявками мейкера и тейкера | **без ключа**; до 1 000 событий за запрос, курсор; глубина истории и лимиты — проверить на ПК (этап 4В) |
+| **Kraken Futures** | История API `GET /api/history/v3/market/{tradeable}/orders` — события заявок (выставлена, изменена, снята; номер заявки, сторона, цена, объём) и `…/executions` — сделки с заявками мейкера и тейкера | **без ключа**; до 1 000 событий за запрос, курсор `next-continuation-token`; события заявок с 2022-03-22, сделки с 2022-03-23; виды событий OrderPlaced/Cancelled/Updated/Rejected; в пике ≈ 1 000 событий за 0,6 с; заголовков лимитов нет (проба с ПК ADK 2026-12-09) |
 
 Вывод: на Bybit и Binance MBO нет. Живой MBO Kraken spot и Coinbase требует ключ API, что противоречит текущему
 правилу (Q7). Без ключа отдельные заявки есть только в истории Kraken Futures (проверено по документации 2026-12-09) —
