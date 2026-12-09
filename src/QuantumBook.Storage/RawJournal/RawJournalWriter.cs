@@ -178,7 +178,7 @@ public sealed class RawJournalWriter : IRawFrameSink, IAsyncDisposable
         if (_blockCount == 0)
         {
             _blockFirstUs = record.RecvTimeUs;
-            _blockPreviousUs = record.RecvTimeUs;
+            _blockPreviousUs = 0; // первая запись блока — полное время, дальше разности (блок читается сам по себе)
             _blockLastUs = record.RecvTimeUs;
             _blockOpenedAt = _time.GetTimestamp();
         }
@@ -212,7 +212,7 @@ public sealed class RawJournalWriter : IRawFrameSink, IAsyncDisposable
         {
             _lastRetentionAt = _time.GetTimestamp();
             var today = DateOnly.FromDateTime(_time.GetUtcNow().UtcDateTime);
-            var deleted = RawJournalRetention.DeleteOlderThan(_dataRoot, _instrument, today, _options.KeepDays);
+            var deleted = RawJournalRetention.DeleteOlderThan(_dataRoot, _instrument, today, _options.KeepDays, _file is null ? null : _day);
             lock (_statusLock) _deleted += deleted;
         }
     }
@@ -337,14 +337,17 @@ public sealed class RawJournalWriter : IRawFrameSink, IAsyncDisposable
 /// <summary>Срок хранения сырого журнала (решение Q4: 7 дней по умолчанию).</summary>
 public static class RawJournalRetention
 {
-    /// <summary>Удаляет файлы дней старше <paramref name="keepDays"/> (сегодняшний день считается первым).</summary>
-    public static int DeleteOlderThan(string dataRoot, InstrumentId id, DateOnly today, int keepDays)
+    /// <summary>
+    /// Удаляет файлы дней старше <paramref name="keepDays"/> (сегодняшний день считается первым). Файл, в который
+    /// сейчас идёт запись (<paramref name="writing"/>), не трогается никогда.
+    /// </summary>
+    public static int DeleteOlderThan(string dataRoot, InstrumentId id, DateOnly today, int keepDays, DateOnly? writing = null)
     {
         var deleted = 0;
         var oldestKept = today.AddDays(-(keepDays - 1));
         foreach (var (day, path) in RawJournalReader.Files(dataRoot, id))
         {
-            if (day >= oldestKept) continue;
+            if (day >= oldestKept || day == writing) continue;
             try
             {
                 File.Delete(path);

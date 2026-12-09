@@ -462,6 +462,13 @@ public sealed class InstrumentActor
                 // Разрыв считается один раз: при открытии или, если открытия не было (поток без номера), при закрытии без восстановления.
                 if (q.ToUs is null || q.Recovered == false && q.Reason.StartsWith("disconnected, trades may be lost", StringComparison.Ordinal)) Gaps++;
                 if (q.ToUs is { } to && (Book is not null || q.Recovered != true)) GapSeconds += Math.Max(0, to - q.FromUs) / 1_000_000.0;
+
+                // Поток без номера: интервал после обрыва восстановлен перекрытием REST — это уже не пропуск.
+                if (q.Recovered == true && q.ToUs is { } end && q.Reason.StartsWith("recovered by REST overlap", StringComparison.Ordinal))
+                {
+                    Gaps = Math.Max(0, Gaps - 1);
+                    GapSeconds = Math.Max(0, GapSeconds - (Math.Max(0, end - q.FromUs) / 1_000_000.0));
+                }
             }
 
             if (q.State is not StreamState.Normal) LastIssue = q.Reason;
@@ -534,7 +541,7 @@ public sealed class InstrumentActor
                 FramesPerSecond = _framesPerSecond,
                 LatencyP50Ms = p50 / 1000.0,
                 LatencyP99Ms = p99 / 1000.0,
-                Gaps = Gaps + (Trades?.Counters.GapsOpened ?? 0),
+                Gaps = Gaps,
                 GapSeconds = GapSeconds,
                 Resyncs = Book?.Counters.Resyncs ?? 0,
                 Duplicates = Book?.Counters.Dropped ?? Trades?.Counters.Duplicates ?? 0,

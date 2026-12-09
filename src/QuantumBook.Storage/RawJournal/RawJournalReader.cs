@@ -122,7 +122,7 @@ public static class RawJournalReader
 
             var memory = new ReadOnlyMemory<byte>(raw);
             var at = 0;
-            var previous = block.FirstTimeUs;
+            var previous = 0L;
             for (var i = 0; i < block.Count; i++)
             {
                 yield return RawJournalFormat.ReadRecord(memory, ref at, ref previous, streams);

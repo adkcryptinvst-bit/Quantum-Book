@@ -38,7 +38,8 @@ public readonly record struct JournalRecord(
 /// <summary>
 /// Формат <c>*.qraw</c> (DATABASE_DESIGN.md §1, §3, §7). Файл = заголовок + блоки. Блок = заголовок 40 байт
 /// (<c>QRB1</c>, длины, число записей, время первой и последней записи, CRC-32 заголовка и данных) + записи, сжатые zstd.
-/// Запись: вид, номер получения, время получения (разность с предыдущей), соединение, источник, поток, данные.
+/// Запись: вид, номер получения, время получения (у первой записи блока — полное, дальше разность с предыдущей),
+/// соединение, источник, поток, данные. В заголовке блока — наименьшее и наибольшее время (для поиска по времени).
 /// Файл ведётся на инструмент и день UTC по времени получения.
 /// </summary>
 public static class RawJournalFormat
@@ -57,7 +58,13 @@ public static class RawJournalFormat
     public static string Directory(string dataRoot, InstrumentId id)
         => Path.Combine(dataRoot, "raw", CanonicalNames.Of(id.Venue), CanonicalNames.Of(id.Market), id.Symbol);
 
-    public static DateOnly DayOf(long timeUs) => DateOnly.FromDateTime(DateTime.UnixEpoch.AddTicks(timeUs * 10));
+    public static DateOnly DayOf(long timeUs)
+    {
+        const long maxUs = 253_402_300_799_999_999L; // конец 9999-12-31 от 1970-01-01, мкс
+        if (timeUs <= 0) return DateOnly.FromDateTime(DateTime.UnixEpoch);
+        if (timeUs >= maxUs) return DateOnly.MaxValue;
+        return DateOnly.FromDateTime(DateTime.UnixEpoch.AddTicks(timeUs * 10));
+    }
 
     public static long DayStartUs(DateOnly day) => (day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc) - DateTime.UnixEpoch).Ticks / 10;
 
