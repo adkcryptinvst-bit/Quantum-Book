@@ -28,12 +28,39 @@ public sealed class BinancePerpConnector : VenueConnector
     {
         if (spec.Id.Venue != Venue.Binance || spec.Id.Market != MarketType.LinearPerp) throw new ArgumentException("нужен Binance USDⓈ-M perpetual", nameof(spec));
         _symbol = spec.Id.Symbol;
-        var lower = _symbol.ToLowerInvariant();
+        Streams = Feeds(spec);
+        foreach (var s in Streams) _byWireName.Add(s.WireName, s.Binding.Key);
+
+        Endpoints =
+        [
+            new WsEndpoint
+            {
+                Name = "public",
+                Uri = new Uri($"{WsBase}/public/stream?streams={string.Join('/', Streams.Where(s => s.Endpoint == "public").Select(s => s.WireName))}"),
+                RotateAfter = TimeSpan.FromHours(23) + TimeSpan.FromMinutes(40),
+                SilenceTimeout = TimeSpan.FromSeconds(30),
+            },
+            new WsEndpoint
+            {
+                Name = "market",
+                Uri = new Uri($"{WsBase}/market/stream?streams={string.Join('/', Streams.Where(s => s.Endpoint == "market").Select(s => s.WireName))}"),
+                RotateAfter = TimeSpan.FromHours(23) + TimeSpan.FromMinutes(45),
+                SilenceTimeout = TimeSpan.FromSeconds(30),
+            },
+        ];
+    }
+
+
+    /// <summary>Потоки Binance perp с их декодерами (живой режим, повтор журнала, эталоны — одни и те же).</summary>
+    public static IReadOnlyList<VenueFeed> Feeds(InstrumentSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        var lower = spec.Id.Symbol.ToLowerInvariant();
         var book = new StreamKey(spec.Id, "book", "diff");
         var trades = new StreamKey(spec.Id, "trade", "agg");
         var mark = new StreamKey(spec.Id, "funding", "mark");
         var liquidations = new StreamKey(spec.Id, "liquidation", "force");
-        Streams =
+        return
         [
             new VenueFeed(new StreamBinding
             {
@@ -65,25 +92,6 @@ public sealed class BinancePerpConnector : VenueConnector
                 Decoder = new BinanceForceOrderDecoder(spec),
                 StaleAfterUs = long.MaxValue / 4, // ликвидаций может не быть часами — это не обрыв
             }, lower + "@forceOrder", "market"),
-        ];
-        foreach (var s in Streams) _byWireName.Add(s.WireName, s.Binding.Key);
-
-        Endpoints =
-        [
-            new WsEndpoint
-            {
-                Name = "public",
-                Uri = new Uri($"{WsBase}/public/stream?streams={string.Join('/', Streams.Where(s => s.Endpoint == "public").Select(s => s.WireName))}"),
-                RotateAfter = TimeSpan.FromHours(23) + TimeSpan.FromMinutes(40),
-                SilenceTimeout = TimeSpan.FromSeconds(30),
-            },
-            new WsEndpoint
-            {
-                Name = "market",
-                Uri = new Uri($"{WsBase}/market/stream?streams={string.Join('/', Streams.Where(s => s.Endpoint == "market").Select(s => s.WireName))}"),
-                RotateAfter = TimeSpan.FromHours(23) + TimeSpan.FromMinutes(45),
-                SilenceTimeout = TimeSpan.FromSeconds(30),
-            },
         ];
     }
 
@@ -129,38 +137,7 @@ public sealed class BybitLinearConnector : VenueConnector
     {
         if (spec.Id.Venue != Venue.Bybit || spec.Id.Market != MarketType.LinearPerp) throw new ArgumentException("нужен Bybit linear perpetual", nameof(spec));
         _symbol = spec.Id.Symbol;
-        Streams =
-        [
-            new VenueFeed(new StreamBinding
-            {
-                Key = new StreamKey(spec.Id, "book", "full"),
-                Role = StreamRole.Book,
-                Decoder = new BybitOrderbookDecoder(spec),
-                RestDecoder = new BybitOrderbookSnapshotDecoder(spec, BookKind.Full, FullBookSnapshotLevels),
-                BookRule = ExchangeStreams.BookRule(Venue.Bybit, MarketType.LinearPerp, BookKind.Full),
-            }, "orderbook.full." + _symbol, "linear"),
-            new VenueFeed(new StreamBinding
-            {
-                Key = new StreamKey(spec.Id, "trade", "public"),
-                Role = StreamRole.Trades,
-                Decoder = new BybitTradeDecoder(spec),
-                RestDecoder = new BybitRecentTradesDecoder(spec),
-                TradeMode = ExchangeStreams.TradeMode(Venue.Bybit),
-            }, "publicTrade." + _symbol, "linear"),
-            new VenueFeed(new StreamBinding
-            {
-                Key = new StreamKey(spec.Id, "ticker", "main"),
-                Role = StreamRole.Ticker,
-                Decoder = new BybitTickerDecoder(spec),
-            }, "tickers." + _symbol, "linear"),
-            new VenueFeed(new StreamBinding
-            {
-                Key = new StreamKey(spec.Id, "liquidation", "all"),
-                Role = StreamRole.Liquidations,
-                Decoder = new BybitLiquidationDecoder(spec),
-                StaleAfterUs = long.MaxValue / 4,
-            }, "allLiquidation." + _symbol, "linear"),
-        ];
+        Streams = Feeds(spec);
         foreach (var s in Streams) _byTopic.Add(s.WireName, s.Binding.Key);
 
         Endpoints =
@@ -174,6 +151,46 @@ public sealed class BybitLinearConnector : VenueConnector
                 PingInterval = TimeSpan.FromSeconds(20),
                 SilenceTimeout = TimeSpan.FromSeconds(30),
             },
+        ];
+    }
+
+
+    /// <summary>Потоки Bybit linear с их декодерами (живой режим, повтор журнала, эталоны — одни и те же).</summary>
+    public static IReadOnlyList<VenueFeed> Feeds(InstrumentSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        var symbol = spec.Id.Symbol;
+        return
+        [
+            new VenueFeed(new StreamBinding
+            {
+                Key = new StreamKey(spec.Id, "book", "full"),
+                Role = StreamRole.Book,
+                Decoder = new BybitOrderbookDecoder(spec),
+                RestDecoder = new BybitOrderbookSnapshotDecoder(spec, BookKind.Full, FullBookSnapshotLevels),
+                BookRule = ExchangeStreams.BookRule(Venue.Bybit, MarketType.LinearPerp, BookKind.Full),
+            }, "orderbook.full." + symbol, "linear"),
+            new VenueFeed(new StreamBinding
+            {
+                Key = new StreamKey(spec.Id, "trade", "public"),
+                Role = StreamRole.Trades,
+                Decoder = new BybitTradeDecoder(spec),
+                RestDecoder = new BybitRecentTradesDecoder(spec),
+                TradeMode = ExchangeStreams.TradeMode(Venue.Bybit),
+            }, "publicTrade." + symbol, "linear"),
+            new VenueFeed(new StreamBinding
+            {
+                Key = new StreamKey(spec.Id, "ticker", "main"),
+                Role = StreamRole.Ticker,
+                Decoder = new BybitTickerDecoder(spec),
+            }, "tickers." + symbol, "linear"),
+            new VenueFeed(new StreamBinding
+            {
+                Key = new StreamKey(spec.Id, "liquidation", "all"),
+                Role = StreamRole.Liquidations,
+                Decoder = new BybitLiquidationDecoder(spec),
+                StaleAfterUs = long.MaxValue / 4,
+            }, "allLiquidation." + symbol, "linear"),
         ];
     }
 
@@ -218,4 +235,19 @@ public sealed class BybitLinearConnector : VenueConnector
     protected override Uri SnapshotUri(StreamKey stream) => new($"{RestBase}/v5/market/full_orderbook?category=linear&symbol={_symbol}");
 
     protected override Uri? RecentTradesUri(StreamKey stream) => new($"{RestBase}/v5/market/recent-trade?category=linear&symbol={_symbol}&limit=1000");
+}
+
+/// <summary>Потоки инструмента по бирже — для повтора журнала, эталонов и отчётов без живого соединения.</summary>
+public static class LiveFeeds
+{
+    public static IReadOnlyList<VenueFeed> For(InstrumentSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        return spec.Id switch
+        {
+            { Venue: Venue.Binance, Market: MarketType.LinearPerp } => BinancePerpConnector.Feeds(spec),
+            { Venue: Venue.Bybit, Market: MarketType.LinearPerp } => BybitLinearConnector.Feeds(spec),
+            _ => throw new NotSupportedException($"{spec.Id}: потоки не описаны"),
+        };
+    }
 }

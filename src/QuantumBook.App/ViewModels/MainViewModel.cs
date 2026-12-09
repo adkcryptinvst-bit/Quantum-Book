@@ -7,18 +7,25 @@ using QuantumBook.Core.Profile;
 
 namespace QuantumBook.App.ViewModels;
 
-/// <summary>Главное окно-заготовка этапа 1А: статус-строка, блокировка, смена пароля.</summary>
-public sealed class MainViewModel : ObservableObject, IDisposable
+/// <summary>Главное окно: ленты сделок этапа 2Б, «Диагностика», статус-строка, блокировка, смена пароля.</summary>
+internal sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
+    private readonly DispatcherTimer _tapeTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly AppSettings _settings;
     private string _memory = string.Empty;
     private string _disk = string.Empty;
     private readonly string _version = Format.Version;
 
-    public MainViewModel(OwnerProfile profile, AppSettings settings, Action lockNow, Action changePassword)
+    public MainViewModel(OwnerProfile profile, AppSettings settings, MarketHost market, Action lockNow, Action changePassword, Action openDiagnostics)
     {
         _settings = settings;
+        Tapes = [.. market.Venues.Select(v => new TapeViewModel(v))];
+        DiagnosticsCommand = new RelayCommand(openDiagnostics);
+        _tapeTimer.Tick += (_, _) =>
+        {
+            foreach (var tape in Tapes) tape.Refresh();
+        };
         ProfileName = profile.Name;
         AutoLockText = "Автоблокировка: " + Format.AutoLock(profile.AutoLockMinutes);
         LockCommand = new RelayCommand(lockNow);
@@ -32,6 +39,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public string AutoLockText { get; }
     public RelayCommand LockCommand { get; }
     public RelayCommand ChangePasswordCommand { get; }
+    public RelayCommand DiagnosticsCommand { get; }
+    public IReadOnlyList<TapeViewModel> Tapes { get; }
 
     public string MemoryText
     {
@@ -48,6 +57,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void Start()
     {
         _timer.Start();
+        _tapeTimer.Start();
         _ = RefreshAsync();
     }
 
@@ -59,5 +69,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         DiskText = $"Данные: {Format.Gigabytes(disk.UsedBytes)} из {_settings.DiskBudgetGb} ГБ";
     }
 
-    public void Dispose() => _timer.Stop();
+    public void Dispose()
+    {
+        _timer.Stop();
+        _tapeTimer.Stop();
+    }
 }

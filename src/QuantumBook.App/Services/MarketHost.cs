@@ -1,0 +1,271 @@
+using System.Globalization;
+using System.Text;
+using System.Threading.Channels;
+using QuantumBook.Exchanges.Archive;
+using QuantumBook.Exchanges.Live;
+using QuantumBook.Exchanges.Transport;
+using QuantumBook.MarketData.Events;
+using QuantumBook.MarketData.Instruments;
+using QuantumBook.MarketData.Pipeline;
+using QuantumBook.MarketData.Serialization;
+using QuantumBook.Storage.Fixtures;
+using QuantumBook.Storage.RawJournal;
+
+namespace QuantumBook.App.Services;
+
+/// <summary>Один инструмент вживую: журнал пишется сразу, сессия появляется, когда загружена спецификация.</summary>
+internal sealed class MarketVenue(InstrumentId id, RawJournalWriter journal)
+{
+    private VenueSession? _session;
+    private string? _startup = "загрузка спецификации инструмента…";
+
+    public InstrumentId Id { get; } = id;
+    public RawJournalWriter Journal { get; } = journal;
+
+    public VenueSession? Session
+    {
+        get => Volatile.Read(ref _session);
+        set => Volatile.Write(ref _session, value);
+    }
+
+    /// <summary>Что происходит до запуска сессии (или почему она не запустилась).</summary>
+    public string? Startup
+    {
+        get => Volatile.Read(ref _startup);
+        set => Volatile.Write(ref _startup, value);
+    }
+
+    public string Name => Id.Venue switch
+    {
+        Venue.Binance => "Binance",
+        Venue.Bybit => "Bybit",
+        _ => Id.Venue.ToString(),
+    };
+}
+
+/// <summary>
+/// Живой сбор этапа 2Б: Binance и Bybit BTCUSDT perpetual. Работает с момента входа до выхода из приложения
+/// (блокировка экрана сбор не останавливает). Пишет сырой журнал и журнал качества, отдаёт окнам только кадры.
+/// </summary>
+internal sealed class MarketHost : IAsyncDisposable
+{
+    public static readonly InstrumentId[] Instruments =
+    [
+        new(Venue.Binance, MarketType.LinearPerp, "BTCUSDT"),
+        new(Venue.Bybit, MarketType.LinearPerp, "BTCUSDT"),
+    ];
+
+    private readonly string _dataRoot;
+    private readonly string _logs;
+    private readonly RecvClock _clock = new();
+    private readonly RecvSequence _sequence = new();
+    private readonly HttpRestTransport _rest;
+    private readonly QualityLog _quality;
+    private readonly CancellationTokenSource _stop = new();
+    private readonly List<Task> _starting = [];
+
+    public MarketHost(string dataRoot, string logsDirectory)
+    {
+        _dataRoot = dataRoot;
+        _logs = logsDirectory;
+        _rest = new HttpRestTransport(_clock, "QuantumBook/" + Format.Version.TrimStart('v'));
+        _quality = new QualityLog(logsDirectory, dataRoot);
+        Venues = [.. Instruments.Select(id => new MarketVenue(id, new RawJournalWriter(dataRoot, id)))];
+    }
+
+    public IReadOnlyList<MarketVenue> Venues { get; }
+
+    public string DataRoot => _dataRoot;
+
+    public string LogsDirectory => _logs;
+
+    public QualityLog Quality => _quality;
+
+    public long NowUs => _clock.NowUs();
+
+    public void Start()
+    {
+        foreach (var venue in Venues)
+        {
+            _starting.Add(Task.Run(() => StartVenueAsync(venue)));
+        }
+    }
+
+    private async Task StartVenueAsync(MarketVenue venue)
+    {
+        var context = new LiveContext
+        {
+            Clock = _clock,
+            Sequence = _sequence,
+            Sockets = new ClientWebSocketFactory(),
+            Rest = _rest,
+            Journal = venue.Journal,
+        };
+        try
+        {
+            var session = await VenueSession.StartAsync(
+                venue.Id,
+                context,
+                new MarketSessionOptions { DataRoot = _dataRoot },
+                _quality,
+                message => venue.Startup = message,
+                _stop.Token).ConfigureAwait(false);
+            venue.Startup = $"спецификация: {session.SpecSource}";
+            venue.Session = session;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception) when (exception is NotSupportedException or IOException or UnauthorizedAccessException)
+        {
+            venue.Startup = "не запущен: " + exception.Message;
+        }
+    }
+
+    /// <summary>«Сохранить эталон»: последние <paramref name="seconds"/> секунд каждого потока — в <c>data\fixtures\{время}</c>.</summary>
+    public async Task<(string Directory, IReadOnlyList<FixtureExport> Files)> SaveFixturesAsync(int seconds = 30)
+    {
+        var now = _clock.NowUs();
+        var stamp = DateTime.UnixEpoch.AddTicks(now * 10).ToString("yyyy-MM-dd_HHmmss", CultureInfo.InvariantCulture);
+        var directory = Path.Combine(_dataRoot, "fixtures", stamp);
+        // Журнал пишет блок раз в секунду: подождём, чтобы последние кадры попали на диск.
+        await Task.Delay(TimeSpan.FromSeconds(1.5)).ConfigureAwait(false);
+        return await Task.Run(() =>
+        {
+            var files = new List<FixtureExport>();
+            foreach (var venue in Venues)
+            {
+                if (venue.Session is not { } session) continue;
+                var from = now - (seconds * 1_000_000L);
+                foreach (var feed in LiveFeeds.For(session.Spec))
+                {
+                    var name = $"{CanonicalNames.Of(venue.Id.Venue)}-{CanonicalNames.Of(venue.Id.Market)}-{feed.Binding.Key.Kind}-{feed.Binding.Key.Variant}";
+                    var records = RawJournalReader.ReadRange(_dataRoot, venue.Id, from, now + 2_000_000);
+                    files.Add(FixtureExporter.Export(records, feed.Binding.Key, session.Spec, feed.Binding.Decoder, feed.Binding.RestDecoder, directory, name));
+                }
+            }
+
+            return (directory, (IReadOnlyList<FixtureExport>)files);
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>«Проверить полноту за вчера» для каждой биржи.</summary>
+    public async Task<IReadOnlyList<(MarketVenue Venue, CompletenessRun? Run, string? Problem)>> CheckCompletenessAsync(DateOnly day, IProgress<string>? progress)
+    {
+        var results = new List<(MarketVenue, CompletenessRun?, string?)>();
+        using var downloader = new ArchiveDownloader(userAgent: "QuantumBook/" + Format.Version.TrimStart('v'));
+        foreach (var venue in Venues)
+        {
+            var spec = venue.Session?.Spec ?? InstrumentLoader.ReadCache(_dataRoot, venue.Id);
+            if (spec is null)
+            {
+                results.Add((venue, null, "нет спецификации инструмента"));
+                continue;
+            }
+
+            var run = await Task.Run(() => CompletenessRunner.RunAsync(
+                spec,
+                day,
+                (from, to) => RawJournalReader.ReadRange(_dataRoot, venue.Id, from, to)
+                    .Where(r => r.Kind == ActorInputKind.Frame)
+                    .Select(r => r.ToFrame()),
+                downloader,
+                Path.Combine(_dataRoot, "tmp"),
+                Path.Combine(_logs, "reports"),
+                progress,
+                _stop.Token)).ConfigureAwait(false);
+            results.Add((venue, run, null));
+        }
+
+        return results;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _stop.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(_starting).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        foreach (var venue in Venues)
+        {
+            if (venue.Session is { } session) await session.DisposeAsync().ConfigureAwait(false);
+            await venue.Journal.DisposeAsync().ConfigureAwait(false);
+        }
+
+        await _quality.DisposeAsync().ConfigureAwait(false);
+        _rest.Dispose();
+        _stop.Dispose();
+    }
+}
+
+/// <summary>
+/// Журнал качества <c>logs\quality-yyyyMMdd.jsonl</c>: каждая отметка качества (пропуск, пересинхронизация,
+/// устаревание, обрыв) одной строкой канонического JSON. Пишет отдельный поток; актор только кладёт в очередь.
+/// </summary>
+internal sealed class QualityLog : ICanonicalSink, IInstrumentCatalog, IAsyncDisposable
+{
+    private readonly string _directory;
+    private readonly string _dataRoot;
+    private static readonly UTF8Encoding NoBom = new(false);
+    private readonly Dictionary<(InstrumentId, int), InstrumentSpec> _specs = [];
+    private readonly Channel<QualityEvent> _queue = Channel.CreateBounded<QualityEvent>(new BoundedChannelOptions(10_000) { SingleReader = true });
+    private readonly Task _loop;
+    private long _written;
+    private long _lost;
+
+    public QualityLog(string directory, string dataRoot)
+    {
+        _directory = directory;
+        _dataRoot = dataRoot;
+        _loop = Task.Run(RunAsync);
+    }
+
+    public long Written => Interlocked.Read(ref _written);
+
+    public long Lost => Interlocked.Read(ref _lost);
+
+    public void Publish(MarketEvent marketEvent)
+    {
+        if (marketEvent is QualityEvent quality && !_queue.Writer.TryWrite(quality)) Interlocked.Increment(ref _lost);
+    }
+
+    private async Task RunAsync()
+    {
+        await foreach (var e in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            try
+            {
+                Directory.CreateDirectory(_directory);
+                var day = DateTime.UnixEpoch.AddTicks(e.Meta.RecvTimeUs * 10).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+                var line = CanonicalJson.Serialize(e, this) + "\n";
+                await File.AppendAllTextAsync(Path.Combine(_directory, $"quality-{day}.jsonl"), line, NoBom).ConfigureAwait(false);
+                Interlocked.Increment(ref _written);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or KeyNotFoundException)
+            {
+                Interlocked.Increment(ref _lost);
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _queue.Writer.TryComplete();
+        await _loop.ConfigureAwait(false);
+    }
+
+    /// <summary>Спецификация для записи: из кэша инструмента (сессия пишет его до запуска потоков).</summary>
+    public InstrumentSpec Resolve(InstrumentId id, int specVersion)
+    {
+        if (_specs.TryGetValue((id, specVersion), out var spec)) return spec;
+        spec = InstrumentLoader.ReadCache(_dataRoot, id);
+        if (spec is null || spec.SpecVersion != specVersion) throw new KeyNotFoundException($"нет спецификации {id} версии {specVersion}");
+        _specs[(id, specVersion)] = spec;
+        return spec;
+    }
+}

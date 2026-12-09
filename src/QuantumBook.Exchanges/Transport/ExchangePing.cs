@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 
-namespace QuantumBook.App.Services;
+namespace QuantumBook.Exchanges.Transport;
 
 public enum PingState
 {
@@ -15,9 +15,9 @@ public sealed record PingResult(PingState State, int? LatencyMs, string Text, Ti
 
 /// <summary>
 /// Проверка доступности биржи публичным запросом времени сервера. Без ключей и без рыночных данных.
-/// Ответы 403/418/429 не обходим: ждём Retry-After.
+/// Ответы 403/418/429 не обходим: ждём Retry-After. Перенесено из приложения в адаптеры бирж (TD3).
 /// </summary>
-internal static class ExchangePing
+public static class ExchangePing
 {
     public const string BybitTimeUrl = "https://api.bybit.com/v5/market/time";
     public const string BinanceTimeUrl = "https://fapi.binance.com/fapi/v1/time";
@@ -27,7 +27,7 @@ internal static class ExchangePing
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("QuantumBook/" + Format.Version.TrimStart('v'));
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("QuantumBook/" + (typeof(ExchangePing).Assembly.GetName().Version?.ToString(3) ?? "0"));
         return client;
     }
 
@@ -42,7 +42,7 @@ internal static class ExchangePing
             if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden || (int)response.StatusCode == 418)
             {
                 var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(60);
-                return new(PingState.Limited, null, "ограничение биржи, ждём " + Format.Countdown(wait), wait);
+                return new(PingState.Limited, null, "ограничение биржи, ждём " + Countdown(wait), wait);
             }
 
             return response.IsSuccessStatusCode
@@ -55,5 +55,11 @@ internal static class ExchangePing
                 ? new(PingState.Checking, null, "проверка…")
                 : new(PingState.Failed, null, "нет связи");
         }
+    }
+
+    private static string Countdown(TimeSpan value)
+    {
+        var seconds = (int)Math.Ceiling(value.TotalSeconds);
+        return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{seconds / 60}:{seconds % 60:00}");
     }
 }

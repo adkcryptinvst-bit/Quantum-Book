@@ -9,6 +9,9 @@ internal static class Format
     public static string Gigabytes(long bytes) =>
         (bytes / 1024d / 1024d / 1024d).ToString(bytes < 10L * 1024 * 1024 * 1024 ? "0.0" : "0", Russian);
 
+    public static string Megabytes(long bytes) =>
+        (bytes / 1024d / 1024d).ToString(bytes < 10L * 1024 * 1024 ? "0.0" : "0", Russian);
+
     public static string Countdown(TimeSpan value)
     {
         var seconds = (int)Math.Ceiling(value.TotalSeconds);
