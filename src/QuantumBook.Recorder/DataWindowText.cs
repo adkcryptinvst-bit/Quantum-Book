@@ -19,6 +19,9 @@ public enum StripKind
 
     /// <summary>Сегодня: время, которое каталог ещё не видел или которое ещё не наступило.</summary>
     Ahead,
+
+    /// <summary>Данные есть, но дыры в них ещё не посчитаны: ни запись, ни пропуск.</summary>
+    Unknown,
 }
 
 /// <summary>Отрезок полосы суток: доли дня от 0 до 1.</summary>
@@ -124,36 +127,29 @@ public static class DataWindowText
     }
 
     /// <summary>
-    /// Полоса суток потока: запись, дозаполнение, пропуски (поверх) и у сегодняшнего дня — время, которого каталог
-    /// ещё не видел. У сырого журнала отрезков нет: файл есть — вся полоса «записано».
+    /// Полоса суток потока: запись, «не проверено», пропуски поверх записи, дозаполнение из архива поверх пропусков
+    /// (время закрыто данными архива), у сегодняшнего дня — время, которого каталог ещё не видел (после
+    /// <paramref name="checkedUtc"/> — последней проверки каталога). У сырого журнала — от первой до последней записи.
     /// </summary>
-    public static IReadOnlyList<StripPart> Strip(DayLine line, DateTime utcNow)
+    public static IReadOnlyList<StripPart> Strip(DayLine line, DateTime utcNow, DateTime? checkedUtc = null)
     {
         ArgumentNullException.ThrowIfNull(line);
         var start = DataCalendar.DayStartUs(line.Cell.Day);
         double Fraction(long us) => Math.Clamp((us - start) / (double)DayUs, 0, 1);
         var parts = new List<StripPart>();
-        var nowFraction = line.Cell.Live ? Fraction((utcNow - DateTime.UnixEpoch).Ticks / 10) : 1;
-        if (line.Stream == DataKind.Journal)
+        // Порядок — порядок рисования: пропуск поверх записи (отметка посреди данных видна), дозаполнение — поверх пропуска.
+        foreach (var kind in new[] { SpanKind.Recorded, SpanKind.Unknown, SpanKind.Missing, SpanKind.Filled })
         {
-            if (line.Cell.State == DayState.Full) parts.Add(new StripPart(0, nowFraction, StripKind.Recorded));
-        }
-        else
-        {
-            // Порядок — порядок рисования: пропуск поверх записи (отметка посреди данных видна).
-            foreach (var kind in new[] { SpanKind.Recorded, SpanKind.Filled, SpanKind.Missing })
+            foreach (var span in line.Spans.Where(s => s.Kind == kind).OrderBy(s => s.FromUs))
             {
-                foreach (var span in line.Spans.Where(s => s.Kind == kind).OrderBy(s => s.FromUs))
-                {
-                    parts.Add(new StripPart(Fraction(span.FromUs), Fraction(span.ToUs), Kind(kind)));
-                }
+                parts.Add(new StripPart(Fraction(span.FromUs), Fraction(span.ToUs), Kind(kind)));
             }
         }
 
         if (line.Cell.Live)
         {
-            // Правее последнего отрезка каталог ещё ничего не видел (или время не наступило).
-            var seen = parts.Count == 0 ? 0 : parts.Max(p => p.To);
+            // Правее последнего отрезка и последней проверки каталога каталог ещё ничего не видел (или время не наступило).
+            var seen = Math.Max(parts.Count == 0 ? 0 : parts.Max(p => p.To), checkedUtc is { } at ? Fraction((at - DateTime.UnixEpoch).Ticks / 10) : 0);
             if (seen < 1) parts.Insert(0, new StripPart(seen, 1, StripKind.Ahead));
         }
 
@@ -164,6 +160,7 @@ public static class DataWindowText
     {
         SpanKind.Recorded => StripKind.Recorded,
         SpanKind.Filled => StripKind.Filled,
+        SpanKind.Unknown => StripKind.Unknown,
         _ => StripKind.Missing,
     };
 
@@ -174,12 +171,33 @@ public static class DataWindowText
     public static IReadOnlyList<string> Spans(DayLine line, int max = 100)
     {
         ArgumentNullException.ThrowIfNull(line);
+        if (line.Stream == DataKind.Journal)
+        {
+            return line.Spans.Count == 0
+                ? []
+                : [$"записи журнала {DataCalendar.Time(line.Spans.Min(s => s.FromUs))}–{DataCalendar.EndTime(line.Spans.Max(s => s.ToUs))} (дыры внутри сырого журнала не считаются)"];
+        }
+
         var shown = line.Spans.Where(s => s.Kind != SpanKind.Recorded).OrderBy(s => s.FromUs).ThenBy(s => s.ToUs).ToList();
         var lines = shown.Take(max).Select(s =>
             $"{DataCalendar.Time(s.FromUs)}–{DataCalendar.EndTime(s.ToUs)} · {DataCalendar.Duration(s.ToUs - s.FromUs)} · "
-            + (s.Kind == SpanKind.Filled ? "дозаполнено из архива биржи" : "пропуск: " + (s.Reason ?? "нет данных"))).ToList();
+            + s.Kind switch
+            {
+                SpanKind.Filled => "дозаполнено из архива биржи",
+                SpanKind.Unknown => "данные есть, дыры в них ещё не посчитаны (идёт проверка каталога)",
+                _ => "пропуск: " + (s.Reason ?? "нет данных"),
+            }).ToList();
         if (shown.Count > max) lines.Add($"… и ещё отрезков: {N(shown.Count - max)}");
-        if (shown.Count == 0 && line.Stream != DataKind.Journal && line.Spans.Count > 0) lines.Add("пропусков нет: весь день — наша запись");
+        if (shown.Count == 0 && line.Spans.Count > 0)
+        {
+            // «Пропусков нет» — только у полного дня: у неполного причина не во времени (сверка, отметка без длины).
+            lines.Add(line.Cell.State != DayState.Full
+                ? "отрезков без данных по времени нет — причина неполноты в строке состояния выше"
+                : line.Cell.Live
+                    ? "пропусков нет до последней проверки каталога"
+                    : "пропусков нет: весь день — наша запись");
+        }
+
         return lines;
     }
 
@@ -195,13 +213,18 @@ public static class DataWindowText
             + (f.Problem is { } problem ? " · ПРОБЛЕМА: " + problem : string.Empty))];
     }
 
-    /// <summary>Итог сверки сделок дня с архивом биржи; сверки не было — пусто.</summary>
-    public static IReadOnlyList<string> Reconciliation(CompletenessMark? mark)
+    /// <summary>
+    /// Итог сверки сделок дня с архивом биржи; сверки не было — пусто. Файл нашей записи с тех пор изменился
+    /// (<paramref name="recordedBytes"/> не равен размеру при сверке) — итог помечен «УСТАРЕЛО».
+    /// </summary>
+    public static IReadOnlyList<string> Reconciliation(CompletenessMark? mark, long? recordedBytes = null)
     {
         if (mark is null) return [];
+        var stale = recordedBytes is { } bytes && bytes != mark.RecordedBytes;
         var lines = new List<string>
         {
-            $"Архив биржи {mark.Archive}: сделок {N(mark.ArchiveTrades)} · сверено {Local(mark.AtUtc)}",
+            (stale ? "УСТАРЕЛО: файл записи дописан после сверки, сверка повторится · " : string.Empty)
+            + $"Архив биржи {mark.Archive}: сделок {N(mark.ArchiveTrades)} · сверено {Local(mark.AtUtc)}",
         };
         if (mark.Problem is { } problem)
         {
@@ -252,7 +275,7 @@ public static class DataWindowText
         text.Append(CultureInfo.InvariantCulture, $"запись удалит самое старое из разрешённого, пока не станет ≤\u00A0{DiskBudget.TargetPercent}\u00A0% — файлов {N(preview.RemoveFiles)}, {Size(preview.RemoveBytes)}.");
         if (preview.Exceeded)
         {
-            text.Append(CultureInfo.InvariantCulture, $" Даже после этого бюджет останется превышен: до {DiskBudget.TargetPercent}\u00A0% по правилам не освободить, строка «Данные» станет красной.");
+            text.Append(CultureInfo.InvariantCulture, $" Даже после этого бюджет останется превышен: до {DiskBudget.TargetPercent}\u00A0% по правилам не освободить, строка «Данные» станет красной, а дозаполнение из архивов не качается, пока занято ≥\u00A0{DiskBudget.ActPercent}\u00A0%.");
         }
 
         text.Append(" Сделки, события, спецификации, каталог и история свечей не удаляются никогда.");
@@ -280,7 +303,7 @@ public static class DataWindowText
         return $"Бюджет {gb} ГБ применён: занято {percent} %" + preview.Level switch
         {
             BudgetLevel.Warning => $" — жёлтое предупреждение, с {DiskBudget.ActPercent} % начнётся удаление самого старого",
-            BudgetLevel.Critical when preview.Exceeded => " — БЮДЖЕТ ПРЕВЫШЕН: удалять по правилам нечего, строка «Данные» красная",
+            BudgetLevel.Critical when preview.Exceeded => $" — БЮДЖЕТ ПРЕВЫШЕН: удалять по правилам нечего, строка «Данные» красная, дозаполнение из архивов не качается, пока занято ≥ {DiskBudget.ActPercent} %",
             _ => string.Empty,
         } + ".";
     }
@@ -300,11 +323,11 @@ public static class DataWindowText
         var lines = new List<string>();
         if (budget.Exceeded)
         {
-            lines.Add($"БЮДЖЕТ ПРЕВЫШЕН: по правилам место до {DiskBudget.TargetPercent} % не освободить (сделки, свечи и последние дни под защитой) — увеличьте бюджет или освободите место");
+            lines.Add($"БЮДЖЕТ ПРЕВЫШЕН: по правилам место до {DiskBudget.TargetPercent} % не освободить (сделки, свечи и последние дни под защитой) — увеличьте бюджет или освободите место; дозаполнение из архивов не качается");
         }
         else if (budget.Level == BudgetLevel.Critical)
         {
-            lines.Add($"Занято ≥ {DiskBudget.ActPercent} %: удаляется самое старое из разрешённого до {DiskBudget.TargetPercent} %");
+            lines.Add($"Занято ≥ {DiskBudget.ActPercent} %: удаляется самое старое из разрешённого до {DiskBudget.TargetPercent} %; пока так — дозаполнение из архивов не качается");
         }
         else if (budget.Level == BudgetLevel.Warning)
         {
@@ -315,6 +338,36 @@ public static class DataWindowText
         if (budget.Error is { } error) lines.Add(Capital(error));
         foreach (var kept in budget.Recent.Where(r => r.Error is not null)) lines.Add($"Не удалён: {kept.What} — {kept.Error}");
         return lines;
+    }
+
+    /// <summary>
+    /// Путь отчёта полноты от записи — полный путь, если это отчёт <c>completeness-….md</c> прямо в
+    /// <c>reports</c> папки журналов окна (<paramref name="logsDirectory"/>); иначе <see langword="null"/>: окно
+    /// открывает файлы оболочкой Windows и чужой путь не откроет.
+    /// </summary>
+    public static string? ReportFile(string? path, string logsDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(logsDirectory)) return null;
+        string full;
+        string reports;
+        try
+        {
+            full = Path.GetFullPath(path);
+            reports = Path.GetFullPath(Path.Combine(logsDirectory, "reports")).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+
+        var name = Path.GetFileName(full);
+        return string.Equals(Path.GetDirectoryName(full), reports, StringComparison.OrdinalIgnoreCase)
+               && name.StartsWith("completeness-", StringComparison.OrdinalIgnoreCase)
+               && name.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+               && !name.Contains(':', StringComparison.Ordinal)
+               && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
+            ? full
+            : null;
     }
 
     /// <summary>Запись старой версии не знает команды окна «Данные» — нужна «Обновить запись».</summary>

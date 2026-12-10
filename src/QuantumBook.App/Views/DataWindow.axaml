@@ -28,6 +28,15 @@
     <Style Selector="TextBlock.removed, SelectableTextBlock.removed">
       <Setter Property="Foreground" Value="{StaticResource QbMuted}" />
     </Style>
+    <!-- В теме muted/faint только у TextBlock: у выделяемого текста окна — те же цвета. -->
+    <Style Selector="SelectableTextBlock.muted">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{StaticResource QbMuted}" />
+    </Style>
+    <Style Selector="SelectableTextBlock.faint">
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="Foreground" Value="{StaticResource QbFaint}" />
+    </Style>
     <Style Selector="SelectableTextBlock.mono">
       <Setter Property="FontFamily" Value="Consolas, Cascadia Mono, monospace" />
       <Setter Property="FontSize" Value="12" />
@@ -154,7 +163,7 @@
             <StackPanel Grid.Column="2" Spacing="6">
               <TextBlock Classes="section" Text="Бюджет, ГБ" />
               <Grid ColumnDefinitions="*,Auto">
-                <TextBox Classes="qb" Text="{Binding BudgetInput}" PlaceholderText="300" />
+                <TextBox Classes="qb" Text="{Binding BudgetInput}" PlaceholderText="300" IsEnabled="{Binding BudgetIdle}" />
                 <Button Grid.Column="1" Classes="qb primary" Margin="8,0,0,0" Content="Применить"
                         ToolTip.Tip="Запись берёт новый бюджет сразу, без перезапуска и перерыва в данных. Если что-то удалится — сначала покажу что и сколько"
                         Command="{Binding ApplyBudgetCommand}" />
@@ -301,6 +310,7 @@
                 <Border Classes="swatch" Background="#3FB8FF" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="наша запись" />
                 <Border Classes="swatch" Background="#B48CFF" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="дозаполнено из архива" />
                 <Border Classes="swatch" Background="#FFD45E" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="пропуск" />
+                <Border Classes="swatch" Background="#6B7A90" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="не проверено" />
                 <Border Classes="swatch" Background="#1C3354" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="нет данных" />
                 <Border Classes="swatch" Background="#0B1729" BorderBrush="#1C3354" BorderThickness="1" /><TextBlock Classes="faint" Text="ещё не видно (сегодня)" />
               </StackPanel>

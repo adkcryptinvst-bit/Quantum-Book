@@ -143,6 +143,13 @@ public sealed record RecorderRequest
 
     /// <summary>Новый бюджет диска, ГБ.</summary>
     public int? BudgetGb { get; init; }
+
+    /// <summary>
+    /// К <see cref="RecorderOp.SetBudget"/>: по какой проверке окно показало «что удалится»
+    /// (<see cref="BudgetPreview.CheckedUtc"/>). Удаляется только показанное и подтверждённое; каталог с тех пор
+    /// проверен заново — бюджет не меняется, окно считает заново.
+    /// </summary>
+    public DateTime? ConfirmedCheckedUtc { get; init; }
 }
 
 public sealed record RecorderResponse
@@ -166,6 +173,9 @@ public sealed record RecorderResponse
 
     /// <summary>Что удалится с новым бюджетом (на запрос <see cref="RecorderOp.BudgetPreview"/>).</summary>
     public BudgetPreview? Preview { get; init; }
+
+    /// <summary>Команда запустила задачу записи (ход виден в <see cref="RecorderSnapshot.Job"/>); иначе — применится позже.</summary>
+    public bool? JobStarted { get; init; }
 
     public static RecorderResponse Fail(string error) => new() { Ok = false, Error = error };
 }

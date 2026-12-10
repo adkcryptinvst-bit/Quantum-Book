@@ -58,6 +58,9 @@ public enum SpanKind
 
     /// <summary>Дозаполнено из архива биржи.</summary>
     Filled = 3,
+
+    /// <summary>Данные есть, но дыры в них ещё не посчитаны (каталог не дошёл до файла): ни запись, ни пропуск.</summary>
+    Unknown = 4,
 }
 
 public sealed record DaySpan(long FromUs, long ToUs, SpanKind Kind, string? Reason);
@@ -240,8 +243,17 @@ public static class DataCalendar
 
         if (stream == DataKind.Journal)
         {
-            return Result(DayState.Full, $"сырой журнал есть: {Gigabytes(bytes)} ГБ" + (live ? ", день идёт" : string.Empty));
+            // Полоса — от первой до последней записи журнала (дыры внутри журнала каталог не считает).
+            var journal = files.Where(f => f.MissingSinceUtc is null && f.FirstTimeUs is not null && f.LastTimeUs is not null)
+                .Select(f => Clip(new DaySpan(f.FirstTimeUs!.Value, f.LastTimeUs!.Value, SpanKind.Recorded, null), start, end))
+                .OfType<DaySpan>()
+                .ToList();
+            return Result(DayState.Full, $"сырой журнал есть: {Gigabytes(bytes)} ГБ" + (live ? ", день идёт" : string.Empty), spans: journal);
         }
+
+        // Дыры файла ещё не посчитаны (каталог прошлой версии, первая проверка не дошла до файла): «полным» быть не может,
+        // а время с данными — не «наша запись без пропусков», а «не проверено».
+        var holesUnknown = recorded is { HolesKnown: false };
 
         // Время без данных: края дня, дыры, отметки качества потока, непроверенное каталогом время.
         var missing = new List<DaySpan>();
@@ -261,7 +273,7 @@ public static class DataCalendar
             if (first - start > tolerance) missing.Add(new DaySpan(start, first, SpanKind.Missing, $"запись началась в {Time(first)}"));
             if (end - lastUs > tolerance) missing.Add(new DaySpan(lastUs, end, SpanKind.Missing, open ? $"данных после {Time(lastUs)} ещё нет в каталоге" : $"запись кончилась в {Time(lastUs)}"));
             foreach (var hole in holes) missing.Add(new DaySpan(hole.FromUs, hole.ToUs, SpanKind.Missing, $"нет данных {Duration(hole.LengthUs)}"));
-            covered.AddRange(Cover(first, lastUs, holes, SpanKind.Recorded));
+            covered.AddRange(Cover(first, lastUs, holes, holesUnknown ? SpanKind.Unknown : SpanKind.Recorded));
         }
         else if (recorded is not null)
         {
@@ -277,8 +289,6 @@ public static class DataCalendar
         var merged = Merge(missing, start, end);
         if (notChecked is not null) merged.Add(notChecked);
         var missingUs = merged.Sum(s => s.ToUs - s.FromUs);
-        // Дыры файла ещё не посчитаны (каталог прошлой версии, первая проверка не дошла до файла): «полным» быть не может.
-        var holesUnknown = recorded is { HolesKnown: false };
         var spans = covered.Select(s => Clip(s, start, end)).OfType<DaySpan>().Concat(filledSpans.Select(s => Clip(s, start, end)).OfType<DaySpan>()).Concat(merged).ToList();
 
         if (stream == DataKind.Trades)

@@ -88,10 +88,11 @@ public sealed class DataWindowViewTests : IDisposable
         var line = new DayLine(DataKind.Trades, "agg", Cell(DayState.Partial), spans, [], null);
 
         var parts = DataWindowText.Strip(line, Now);
-        Assert.Equal([StripKind.Recorded, StripKind.Filled, StripKind.Missing], parts.Select(p => p.Kind)); // порядок рисования
+        // Порядок рисования: пропуск поверх записи, дозаполнение из архива — поверх пропуска (время закрыто архивом).
+        Assert.Equal([StripKind.Recorded, StripKind.Missing, StripKind.Filled], parts.Select(p => p.Kind));
         Assert.Equal((0, 0.25), (parts[0].From, parts[0].To));
-        Assert.Equal((0.25, 0.75), (parts[1].From, parts[1].To));
-        Assert.Equal(0.5, parts[2].From, 9);
+        Assert.Equal(0.5, parts[1].From, 9);
+        Assert.Equal((0.25, 0.75), (parts[2].From, parts[2].To));
 
         // Сегодня: правее последнего отрезка каталог ещё ничего не видел — отдельный вид, не «нет данных».
         var live = line with { Cell = Cell(DayState.Partial, live: true) };
@@ -99,12 +100,22 @@ public sealed class DataWindowViewTests : IDisposable
         Assert.Equal(StripKind.Ahead, liveParts[0].Kind);
         Assert.Equal((0.75, 1d), (liveParts[0].From, liveParts[0].To));
 
-        // Сырой журнал: отрезков нет — файл есть, вся полоса «записано» (у сегодняшнего дня — до сейчас).
-        var journal = new DayLine(DataKind.Journal, string.Empty, new CalendarCell(DateOnly.FromDateTime(Now), DayState.Full, 0, 1, false, false, true, "есть"), [], [], null);
-        var journalParts = DataWindowText.Strip(journal, Now);
+        // Сегодня без данных: до последней проверки каталога — «нет данных» (фон), правее — «ещё не видно».
+        var today = DateOnly.FromDateTime(Now);
+        var empty = new DayLine(DataKind.Book, "diff", new CalendarCell(today, DayState.NoData, 0, 0, false, false, true, "день идёт, данных пока нет"), [], [], null);
+        var emptyParts = DataWindowText.Strip(empty, Now, checkedUtc: Now.AddHours(-1));
+        Assert.Equal(StripKind.Ahead, Assert.Single(emptyParts).Kind);
+        Assert.Equal(11d / 24, emptyParts[0].From, 9);
+
+        // Сырой журнал: от первой до последней записи (у сегодняшнего дня правее — «ещё не видно»).
+        var todayStart = DataCalendar.DayStartUs(today);
+        var journal = new DayLine(DataKind.Journal, string.Empty, new CalendarCell(today, DayState.Full, 0, 1, false, false, true, "есть"),
+            [new DaySpan(todayStart + (3600 * S), todayStart + (11 * 3600 * S), SpanKind.Recorded, null)], [], null);
+        var journalParts = DataWindowText.Strip(journal, Now, checkedUtc: Now.AddHours(-1));
         Assert.Equal([StripKind.Ahead, StripKind.Recorded], journalParts.Select(p => p.Kind));
-        Assert.Equal(0.5, journalParts[1].To, 9);
-        Assert.Empty(DataWindowText.Strip(journal with { Cell = journal.Cell with { State = DayState.NoData, Live = false } }, Now));
+        Assert.Equal((11d / 24, 1d), (journalParts[0].From, journalParts[0].To));
+        Assert.Equal((1d / 24, 11d / 24), (journalParts[1].From, journalParts[1].To));
+        Assert.Empty(DataWindowText.Strip(journal with { Spans = [], Cell = journal.Cell with { State = DayState.NoData, Live = false } }, Now));
     }
 
     [Fact]
@@ -127,7 +138,52 @@ public sealed class DataWindowViewTests : IDisposable
             ],
             DataWindowText.Spans(line));
         Assert.Equal(["00:01:00–00:02:00 · 1 мин 0 с · дозаполнено из архива биржи", "… и ещё отрезков: 2"], DataWindowText.Spans(line, max: 1));
-        Assert.Equal(["пропусков нет: весь день — наша запись"], DataWindowText.Spans(line with { Spans = [spans[0]] }));
+
+        // «Пропусков нет» — только у полного дня; у неполного без отрезков причина — в строке состояния (сверка, отметка).
+        var whole = line with { Spans = [spans[0]] };
+        Assert.Equal(["пропусков нет: весь день — наша запись"], DataWindowText.Spans(whole with { Cell = Cell(DayState.Full) }));
+        Assert.Equal(["пропусков нет до последней проверки каталога"], DataWindowText.Spans(whole with { Cell = Cell(DayState.Full, live: true) }));
+        Assert.Equal(["отрезков без данных по времени нет — причина неполноты в строке состояния выше"], DataWindowText.Spans(whole));
+        Assert.Empty(DataWindowText.Spans(whole with { Spans = [] }));
+    }
+
+    private static CatalogFile Recorded(CatalogKind kind, string path, string variant, long firstUs, long lastUs, bool holesKnown = true)
+        => new(path, kind, Btc, Day, variant, CatalogSource.Recorded, Gb, Now, 1, 100, Gb, firstUs, lastUs, null, true, "sha", Now, null, HolesKnown: holesKnown);
+
+    private static DataCalendar.Facts Facts(params CatalogFile[] files) => new()
+    {
+        Instrument = Btc,
+        Files = files,
+        Holes = new Dictionary<string, IReadOnlyList<DataHole>>(),
+        Marks = [],
+        Completeness = [],
+        Removed = [],
+    };
+
+    [Fact]
+    public void Непосчитанные_дыры_не_выглядят_записью_а_журнал_рисуется_по_времени_записей()
+    {
+        // Стакан весь день, но дыры файла ещё не посчитаны: не «полный», полоса — «не проверено», а не «наша запись».
+        var book = Recorded(CatalogKind.Book, "binance/linear_perp/BTCUSDT/2026/12/02/book-diff.qbb", "diff", Start, Start + (86_400 * S) - 1, holesKnown: false);
+        var unknown = DataCalendar.Evaluate(Facts(book), DataKind.Book, "diff", Day, Now, Now);
+        Assert.Equal(DayState.Partial, unknown.Cell.State);
+        Assert.DoesNotContain(unknown.Spans, s => s.Kind == SpanKind.Recorded);
+        Assert.Equal([StripKind.Unknown], DataWindowText.Strip(unknown, Now, Now).Select(p => p.Kind));
+        Assert.EndsWith("данные есть, дыры в них ещё не посчитаны (идёт проверка каталога)", Assert.Single(DataWindowText.Spans(unknown)), StringComparison.Ordinal);
+
+        // Дыры посчитаны, их нет: полный, полоса — наша запись.
+        var known = DataCalendar.Evaluate(Facts(book with { HolesKnown = true }), DataKind.Book, "diff", Day, Now, Now);
+        Assert.Equal(DayState.Full, known.Cell.State);
+        Assert.Equal([StripKind.Recorded], DataWindowText.Strip(known, Now, Now).Select(p => p.Kind));
+        Assert.Equal(["пропусков нет: весь день — наша запись"], DataWindowText.Spans(known));
+
+        // Сырой журнал: полоса — от первой до последней записи, а не весь день.
+        var raw = Recorded(CatalogKind.Journal, "raw/binance/linear_perp/BTCUSDT/2026-12-02.qbj", string.Empty, Start + (3600 * S), Start + (7200 * S));
+        var journal = DataCalendar.Evaluate(Facts(raw), DataKind.Journal, string.Empty, Day, Now, Now);
+        Assert.Equal(DayState.Full, journal.Cell.State);
+        var part = Assert.Single(DataWindowText.Strip(journal, Now, Now));
+        Assert.Equal((StripKind.Recorded, 1d / 24, 2d / 24), (part.Kind, part.From, part.To));
+        Assert.Equal(["записи журнала 01:00:00–02:00:00 (дыры внутри сырого журнала не считаются)"], DataWindowText.Spans(journal));
     }
 
     [Fact]
@@ -167,6 +223,26 @@ public sealed class DataWindowViewTests : IDisposable
         Assert.Equal("НЕОБЪЯСНЁННЫХ пропусков: 3 (отрезков 1)", lines[3]);
         Assert.Equal("Не хранятся: 3 (цена мельче шага цены — 3, TD35)", lines[4]);
         Assert.Equal(2, DataWindowText.Reconciliation(mark with { Problem = "архив повреждён" }).Count);
+
+        // Файл записи дописан после сверки: итог помечен «УСТАРЕЛО» (сверка повторится), а не выдаётся за текущий.
+        Assert.StartsWith("Архив биржи", DataWindowText.Reconciliation(mark with { RecordedBytes = Gb }, Gb)[0], StringComparison.Ordinal);
+        Assert.StartsWith("УСТАРЕЛО: файл записи дописан после сверки", DataWindowText.Reconciliation(mark with { RecordedBytes = Gb }, Gb + 1)[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Отчёт_полноты_открывается_только_из_папки_отчётов_окна()
+    {
+        var logs = Path.Combine(_root, "logs");
+        var reports = Path.Combine(logs, "reports");
+        var good = Path.Combine(reports, "completeness-binance-BTCUSDT-2026-12-02.md");
+        Assert.Equal(Path.GetFullPath(good), DataWindowText.ReportFile(good, logs));
+        Assert.Null(DataWindowText.ReportFile(Path.Combine(reports, "sub", "completeness-x.md"), logs));
+        Assert.Null(DataWindowText.ReportFile(Path.Combine(reports, "..", "completeness-x.md"), logs));
+        Assert.Null(DataWindowText.ReportFile(Path.Combine(_root, "other", "reports", "completeness-x.md"), logs));
+        Assert.Null(DataWindowText.ReportFile(Path.Combine(reports, "notes.md"), logs));
+        Assert.Null(DataWindowText.ReportFile(Path.Combine(reports, "completeness-x.exe"), logs));
+        Assert.Null(DataWindowText.ReportFile(Path.Combine(reports, "completeness-x:stream.md"), logs));
+        Assert.Null(DataWindowText.ReportFile(null, logs));
     }
 
     // ---------- Бюджет ----------
@@ -249,6 +325,58 @@ public sealed class DataWindowViewTests : IDisposable
         for (var i = 0; i < 200 && service.Snapshot().JobRunning; i++) await Task.Delay(50, TestContext.Current.CancellationToken);
         Assert.False(service.Snapshot().JobRunning);
         Assert.True(host.Storage.Summary!.RefreshedUtc > before, service.Snapshot().Job);
+    }
+
+    [Fact]
+    public void Пока_действует_новый_бюджет_из_окна_удаляется_только_подтверждённое()
+    {
+        var day = new DateOnly(2026, 11, 1);
+        var journal = new BudgetItem("raw/binance/linear_perp/BTCUSDT/2026-11-01.qbj", CatalogCategory.Journal, Btc, day, Gb, null);
+        var diff = new BudgetItem("binance/linear_perp/BTCUSDT/2026/11/01/book-diff.qbb", CatalogCategory.Book, Btc, day, Gb, null);
+        var depth = diff with { Path = "binance/linear_perp/BTCUSDT/2026/11/01/book-depth.qbb" };
+        var plan = new BudgetPlan(100 * Gb, 100 * Gb, null, BudgetLevel.Critical, false, [journal, diff, depth], []);
+        var until = Now.AddMinutes(30);
+
+        // Подтверждены журнал и один файл стакана: день стакана удаляется целиком или никак — остаётся только журнал.
+        var guard = new MarketHost.BudgetGuard(100 * Gb, new HashSet<string> { journal.Path, diff.Path }, until);
+        var (allowed, held) = MarketHost.Guarded(plan, guard, Now);
+        Assert.Equal([journal], allowed.Remove);
+        Assert.Contains("удаляется только подтверждённое; ещё файлов 2 (2,0 ГБ)", held, StringComparison.Ordinal);
+
+        // Без подтверждения (старое окно) — ничего; подтверждено всё — план как есть.
+        Assert.Empty(MarketHost.Guarded(plan, guard with { Paths = new HashSet<string>() }, Now).Plan.Remove);
+        Assert.Equal((plan, null), MarketHost.Guarded(plan, guard with { Paths = new HashSet<string> { journal.Path, diff.Path, depth.Path } }, Now));
+
+        // Срок подтверждения вышел, бюджет уже другой или подтверждения нет — обычные правила бюджета.
+        Assert.Equal((plan, null), MarketHost.Guarded(plan, guard, until));
+        Assert.Equal((plan, null), MarketHost.Guarded(plan, guard with { BudgetBytes = 50 * Gb }, Now));
+        Assert.Equal((plan, null), MarketHost.Guarded(plan, null, Now));
+    }
+
+    [Fact]
+    public async Task Новый_бюджет_принимается_только_по_тому_расчёту_что_показан()
+    {
+        var root = Path.Combine(_root, "host");
+        await using var host = new MarketHost(Path.Combine(root, "data"), Path.Combine(root, "logs"), "test");
+        using var service = new RecorderService(host, new RecorderIdentity("dev", 0, "x", 1, 0), Path.Combine(root, "app"), () => (false, false), _ => { }, () => { });
+        await host.RefreshCatalogAsync(full: false, progress: null, TestContext.Current.CancellationToken);
+
+        var preview = host.PreviewBudget(200)!;
+        Assert.NotNull(host.SetBudget(250, preview.CheckedUtc)); // считали 200, применяют 250
+        Assert.Equal(300, host.BudgetGb);
+        Assert.Null(host.SetBudget(200, preview.CheckedUtc));
+        Assert.Equal(200, host.BudgetGb);
+
+        // Каталог проверен заново после расчёта: показанное устарело — бюджет не меняется, окно считает заново.
+        var second = host.PreviewBudget(150)!;
+        await Task.Delay(20, TestContext.Current.CancellationToken);
+        await host.RefreshCatalogAsync(full: false, progress: null, TestContext.Current.CancellationToken);
+        var request = new RecorderRequest { Op = RecorderOp.SetBudget, BudgetGb = 150, ConfirmedCheckedUtc = second.CheckedUtc };
+        var refused = service.Handle(RecorderProtocol.ParseRequest(RecorderProtocol.Serialize(request))!); // время проверки проходит канал без потерь
+        Assert.False(refused.Ok);
+        Assert.Contains("каталог проверен заново", refused.Error, StringComparison.Ordinal);
+        Assert.Equal(200, host.BudgetGb);
+        Assert.False(service.Snapshot().JobRunning);
     }
 
     [Fact]

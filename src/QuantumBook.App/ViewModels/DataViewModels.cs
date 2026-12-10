@@ -98,27 +98,33 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
     private readonly RecorderLink _link;
     private readonly UpdateService _updates;
     private readonly Func<int, string?> _saveBudget;
+    private readonly string _logs;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
     private DateOnly _month;
+    private DateOnly _today;
     private DateTime? _catalogChecked;
     private bool _calendarLoading;
     private bool _calendarAgain;
     private bool _jobWasRunning;
     private (string Instrument, DateOnly Day)? _selected;
     private long _dayVersion;
-    private int? _pendingBudget;
+    private (int Gb, DateTime? CheckedUtc)? _pendingBudget; // показанное «что удалится»: бюджет и проверка каталога, по которой считали
     private string? _reportPath;
-    private string? _logsDirectory;
     private string? _recorderNote;
     private DateTime? _calendarFailedAt;
+    private bool _protocolOld; // запись не разобрала команду окна «Данные» (старая версия)
     private bool _ownJob; // задачу записи запустило это окно: её итог виден и после конца
+    private DateTime? _ownJobAt; // когда окно запустило задачу: начавшаяся позже чужая задача — не своя
 
-    public DataViewModel(RecorderLink link, UpdateService updates, int budgetGb, Func<int, string?> saveBudget)
+    /// <param name="logsDirectory">Папка журналов окна: открыть можно только отчёт полноты из её <c>reports</c>.</param>
+    public DataViewModel(RecorderLink link, UpdateService updates, int budgetGb, Func<int, string?> saveBudget, string logsDirectory)
     {
         _link = link;
         _updates = updates;
         _saveBudget = saveBudget;
+        _logs = logsDirectory;
         _month = Today;
+        _today = Today;
         _budgetInput = budgetGb.ToString(Inv);
         _timer.Tick += (_, _) => Refresh();
         PreviousMonthCommand = new AsyncRelayCommand(() => MoveAsync(-1));
@@ -266,6 +272,9 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _confirmLines, value);
     }
 
+    /// <summary>Бюджет не считается и не применяется: число можно менять.</summary>
+    public bool BudgetIdle => !_budgetBusy;
+
     public AsyncRelayCommand ApplyBudgetCommand { get; }
     public AsyncRelayCommand ConfirmBudgetCommand { get; }
     public RelayCommand CancelBudgetCommand { get; }
@@ -382,7 +391,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         _recorderOk = _link.Connected && snapshot is not null;
         var current = _updates.Current;
         var outdated = snapshot is not null && !current.IsDeveloper && snapshot.Run > 0 && snapshot.Run < current.Run;
-        RecorderOld = (_recorderOld && _recorderOk) || outdated || (_recorderOk && snapshot!.Storage is null);
+        RecorderOld = (_protocolOld && _recorderOk) || outdated || (_recorderOk && snapshot!.Storage is null);
         if (_recorderOk && !RecorderOld) _recorderNote = null;
         var line = !_recorderOk
             ? "Запись не отвечает" + (_link.Error is { } error ? ": " + error : string.Empty) + (snapshot is null ? string.Empty : " — ниже данные последнего ответа")
@@ -391,12 +400,13 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
                 : string.Empty;
         RecorderLine = string.Join("\n", new[] { line, _recorderNote }.Where(t => !string.IsNullOrEmpty(t)));
         if (snapshot is null) return;
-        _logsDirectory = snapshot.LogsDirectory;
 
         RefreshBudget(snapshot.Storage);
         RefreshQueue(snapshot);
 
-        // Задача записи (сверка дня заново, бюджет): ход — любой, итог — только своей; закончилась — календарь и день заново.
+        // Задача записи (сверка дня заново, бюджет): ход — любой, итог — только своей; закончилась — календарь и день
+        // заново. Началась задача, которую окно не запускало (кнопка в «Диагностике»), — её итог уже не «свой».
+        if (snapshot.JobRunning && !_jobWasRunning && (_ownJobAt is not { } own || DateTime.UtcNow - own > TimeSpan.FromSeconds(5))) _ownJob = false;
         Job = snapshot.JobRunning || _ownJob ? snapshot.Job ?? string.Empty : string.Empty;
         if (_jobRunning != snapshot.JobRunning)
         {
@@ -407,11 +417,19 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         if (_jobWasRunning && !snapshot.JobRunning) _ = ReloadAsync();
         _jobWasRunning = snapshot.JobRunning;
 
-        // Новая проверка каталога — календарь и день заново (статусы считаются по каталогу).
+        // Новая проверка каталога или новый день UTC — календарь и день заново (статусы считаются по каталогу и дате).
         var checkedUtc = snapshot.Storage?.Summary?.RefreshedUtc;
-        if (checkedUtc != _catalogChecked && _recorderOk)
+        if ((checkedUtc != _catalogChecked || Today != _today) && _recorderOk)
         {
+            if (checkedUtc != _catalogChecked && ConfirmVisible)
+            {
+                // Показанное «что удалится» посчитано по прежней проверке: запись его уже не примет.
+                CancelBudget();
+                BudgetMessage = "Каталог проверен заново — что удалится, могло измениться: нажмите «Применить» ещё раз";
+            }
+
             _catalogChecked = checkedUtc;
+            _today = Today;
             _ = ReloadAsync();
         }
         else if (_recorderOk && _calendarFailedAt is { } failed && DateTime.UtcNow - failed > TimeSpan.FromSeconds(10))
@@ -426,6 +444,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         if (storage is null)
         {
             UsedLine = "Запись старой версии: каталога хранилища у неё нет — «Обновить запись»";
+            ResetBudget();
             return;
         }
 
@@ -440,22 +459,40 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         if (storage.Budget is not { } budget)
         {
             UsedLine = "Бюджет диска: " + (string.IsNullOrEmpty(storage.Status) ? "жду первой проверки каталога" : storage.Status);
+            ResetBudget();
             return;
         }
 
         UsedLine = DataWindowText.Used(budget);
         UsedFraction = budget.BudgetBytes > 0 ? (double)budget.UsedBytes / budget.BudgetBytes : 0;
         Level = budget.Level;
-        Warnings = DataWindowText.Warnings(budget);
-        Next = budget.Next.Count > 0
+        Warnings = Same(Warnings, DataWindowText.Warnings(budget));
+        Next = Same(Next, budget.Next.Count > 0
             ? [.. budget.Next.Select(n => $"{n.What} · {DataWindowText.Size(n.Bytes)}")]
-            : ["удалять пока нечего: всё под защитой правил"];
+            : ["удалять пока нечего: всё под защитой правил"]);
     }
+
+    /// <summary>Бюджета в снимке нет (запись перезапущена, ещё не проверяла каталог): прежние полоса и списки не показываются.</summary>
+    private void ResetBudget()
+    {
+        UsedFraction = 0;
+        Level = BudgetLevel.Normal;
+        Warnings = [];
+        Next = [];
+    }
+
+    /// <summary>Тот же список — прежний объект: окно не перестраивает строки каждую секунду.</summary>
+    private static IReadOnlyList<string> Same(IReadOnlyList<string> current, IReadOnlyList<string> next)
+        => current.SequenceEqual(next, StringComparer.Ordinal) ? current : next;
+
+    private static bool Same(QueueViewModel a, QueueViewModel b)
+        => a.Title == b.Title && a.Running == b.Running && a.Pass == b.Pass && a.Stopped == b.Stopped
+           && a.Waiting.SequenceEqual(b.Waiting, StringComparer.Ordinal) && a.Checked.SequenceEqual(b.Checked, StringComparer.Ordinal);
 
     private void RefreshQueue(RecorderSnapshot snapshot)
     {
         var nowUs = snapshot.NowUs;
-        Queue = [.. snapshot.Venues.Select(v =>
+        IReadOnlyList<QueueViewModel> queue = [.. snapshot.Venues.Select(v =>
         {
             var title = DataWindowText.Instrument(v.Instrument);
             var limit = v.Session is { LimitedUntilUs: { } until } && until > nowUs
@@ -470,13 +507,14 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
             return new QueueViewModel(
                 title,
                 q.Running is { } running ? "Сейчас: " + running : "Сейчас ничего не скачивается",
-                q.PassUtc is { } pass ? $"Последний проход {pass.ToLocalTime():dd.MM HH:mm}; следующий — через час после него" : string.Empty,
+                q.PassUtc is { } pass ? $"Последний проход {pass.ToLocalTime():dd.MM HH:mm} (часы ПК); следующий — через час после него" : string.Empty,
                 stopped,
                 [.. q.Waiting.Select(w => $"{w.Day:dd.MM} — {w.Text}")],
                 q.Checked is { } done
                     ? done.Count > 0 ? [.. done.Select(c => $"{c.Day:dd.MM} — {c.Text}")] : ["сверенных дней пока нет"]
                     : ["запись старой версии не сообщает последние сверки"]);
         })];
+        if (queue.Count != Queue.Count || queue.Where((q, i) => !Same(q, Queue[i])).Any()) Queue = queue;
     }
 
     private async Task MoveAsync(int months)
@@ -531,14 +569,15 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
                 if (!response.Ok || response.Calendar is not { } calendar)
                 {
                     _calendarFailedAt = DateTime.UtcNow;
-                    _recorderOld = DataWindowText.IsOldRecorder(response.Error);
-                    CalendarStatus = _recorderOld
-                        ? "Запись старой версии не знает окна «Данные»: нажмите «Обновить запись»"
-                        : "Календаря нет: " + (response.Error ?? "запись не ответила");
+                    _protocolOld = DataWindowText.IsOldRecorder(response.Error);
+                    CalendarStatus = (_protocolOld
+                                         ? "Запись старой версии не знает окна «Данные»: нажмите «Обновить запись»"
+                                         : "Календарь не обновлён: " + (response.Error ?? "запись не ответила"))
+                                     + (Rows.Count > 0 ? " · ниже — прежний календарь" : string.Empty);
                     continue;
                 }
 
-                _recorderOld = false;
+                _protocolOld = false;
                 _calendarFailedAt = null;
                 Show(calendar);
                 Removed = response.Removals is { Count: > 0 } removals
@@ -577,7 +616,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         }
 
         Rows = rows;
-        CalendarStatus = (calendar.CheckedUtc is { } at ? $"По проверке каталога {at.ToLocalTime():dd.MM HH:mm}" : "Каталог ещё не проверялся")
+        CalendarStatus = (calendar.CheckedUtc is { } at ? $"По проверке каталога {at.ToLocalTime():dd.MM HH:mm} (часы ПК)" : "Каталог ещё не проверялся")
                          + " · дни UTC · щелчок по клетке — день подробно";
     }
 
@@ -601,9 +640,10 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         if (version != _dayVersion) return; // уже открыт другой день
         if (!response.Ok || response.DayView is not { } view)
         {
-            DayStatus = DataWindowText.IsOldRecorder(response.Error)
-                ? "Запись старой версии не знает окна «Данные»: нажмите «Обновить запись»"
-                : "День не загружен: " + (response.Error ?? "запись не ответила");
+            DayStatus = (DataWindowText.IsOldRecorder(response.Error)
+                            ? "Запись старой версии не знает окна «Данные»: нажмите «Обновить запись»"
+                            : "День не обновлён: " + (response.Error ?? "запись не ответила"))
+                        + (Streams.Count > 0 ? " · ниже — прежние данные дня" : string.Empty);
             return;
         }
 
@@ -620,14 +660,14 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
             line.Cell.State == DayState.Partial,
             line.Cell.State == DayState.Problem,
             line.Cell.State == DayState.Removed,
-            DataWindowText.Strip(line, now),
+            DataWindowText.Strip(line, now, view.CheckedUtc),
             DataWindowText.Spans(line),
             DataWindowText.Files(line),
-            DataWindowText.Reconciliation(line.Completeness)))];
+            DataWindowText.Reconciliation(line.Completeness, line.Files.FirstOrDefault(f => f.Source == CatalogSource.Recorded && !f.Missing)?.Bytes)))];
         _reportPath = response.Report;
         HasReport = response.Report is not null;
-        DayStatus = (view.CheckedUtc is { } at ? $"По проверке каталога {at.ToLocalTime():dd.MM HH:mm}" : "Каталог ещё не проверялся")
-                    + " · время отрезков — UTC · голубое — наша запись, фиолетовое — дозаполнено из архива, жёлтое — пропуск, тёмное — нет данных";
+        DayStatus = (view.CheckedUtc is { } at ? $"По проверке каталога {at.ToLocalTime():dd.MM HH:mm} (часы ПК)" : "Каталог ещё не проверялся")
+                    + " · время отрезков — UTC";
     }
 
     private bool CanRecheck() => _selected is { } s && s.Day < Today && !_jobRunning;
@@ -637,19 +677,17 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
     {
         if (_selected is not { } selected) return;
         var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.CheckCompleteness, Day = selected.Day.ToString("yyyy-MM-dd", Inv) });
-        _ownJob = response.Ok;
+        OwnJob(response.Ok);
         Job = response.Ok ? response.Message ?? "Сверка запущена" : "Сверка не запущена: " + response.Error;
     }
 
     private void OpenReport()
     {
-        if (_reportPath is not { } path || _logsDirectory is not { } logs) return;
-        // Путь пришёл от записи: открыть можно только отчёт в logs\reports.
-        var full = Path.GetFullPath(path);
-        var reports = Path.GetFullPath(Path.Combine(logs, "reports")).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        if (!full.StartsWith(reports, StringComparison.OrdinalIgnoreCase) || !full.EndsWith(".md", StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+        if (_reportPath is not { } path) return;
+        // Путь пришёл от записи: открыть можно только отчёт полноты из logs\reports самого окна.
+        if (DataWindowText.ReportFile(path, _logs) is not { } full || !File.Exists(full))
         {
-            DayStatus = "Отчёт не открыт: его нет в " + reports;
+            DayStatus = "Отчёт не открыт: его нет в " + Path.Combine(_logs, "reports");
             return;
         }
 
@@ -670,6 +708,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         set
         {
             _budgetBusy = value;
+            OnPropertyChanged(nameof(BudgetIdle));
             ApplyBudgetCommand.NotifyCanExecuteChanged();
             ConfirmBudgetCommand.NotifyCanExecuteChanged();
         }
@@ -703,7 +742,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
             {
                 if (DataWindowText.IsOldRecorder(response.Error))
                 {
-                    _recorderOld = true;
+                    _protocolOld = true;
                     BudgetMessage = "Запись старой версии не умеет показать, что удалится: нажмите «Обновить запись», потом «Применить» ещё раз";
                 }
                 else
@@ -716,7 +755,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
 
             if (DataWindowText.Confirm(preview) is { } confirm)
             {
-                _pendingBudget = gb;
+                _pendingBudget = (gb, preview.CheckedUtc);
                 ConfirmText = confirm;
                 ConfirmLines = DataWindowText.ConfirmLines(preview);
                 ConfirmVisible = true;
@@ -724,7 +763,8 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            await SetBudgetAsync(gb, DataWindowText.Applied(preview));
+            // Удалять нечего — тоже с подтверждением «по этой проверке»: запись не удалит то, чего окно не показало.
+            await SetBudgetAsync(gb, preview.CheckedUtc, DataWindowText.Applied(preview));
         }
         finally
         {
@@ -734,13 +774,13 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
 
     private async Task ConfirmBudgetAsync()
     {
-        if (_pendingBudget is not { } gb) return;
+        if (_pendingBudget is not { } pending) return;
         ConfirmVisible = false;
         _pendingBudget = null;
         BudgetBusy = true;
         try
         {
-            await SetBudgetAsync(gb, $"Бюджет {gb} ГБ применён: запись удаляет самое старое из разрешённого — ход виден ниже и в «Диагностике».");
+            await SetBudgetAsync(pending.Gb, pending.CheckedUtc, $"Бюджет {pending.Gb} ГБ применён: запись удаляет показанное — ход виден выше и в «Диагностике».");
         }
         finally
         {
@@ -756,9 +796,13 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         BudgetMessage = "Бюджет не изменён";
     }
 
-    private async Task SetBudgetAsync(int gb, string done)
+    /// <summary>
+    /// Бюджет — записи, с временем проверки каталога, по которой окно показало «что удалится» (<paramref name="checkedUtc"/>):
+    /// запись удаляет только показанное; каталог с тех пор проверен заново — бюджет не меняется, причина — в ответе.
+    /// </summary>
+    private async Task SetBudgetAsync(int gb, DateTime? checkedUtc, string done)
     {
-        var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.SetBudget, BudgetGb = gb });
+        var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.SetBudget, BudgetGb = gb, ConfirmedCheckedUtc = checkedUtc });
         if (!response.Ok)
         {
             BudgetMessage = "Бюджет не изменён: " + response.Error;
@@ -766,12 +810,19 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         }
 
         // Запись взяла бюджет сразу; настройка — чтобы он остался и после перезапуска записи.
-        _ownJob = response.Message is { } started && !started.Contains("применится", StringComparison.Ordinal); // проверка каталога с новым бюджетом
+        OwnJob(response.JobStarted == true); // проверка каталога с новым бюджетом
         var problem = _saveBudget(gb);
         BudgetInput = gb.ToString(Inv);
         BudgetMessage = done
-                        + (response.Message is { } message && message.Contains("применится", StringComparison.Ordinal) ? " " + char.ToUpper(message[0], Format.Russian) + message[1..] + "." : string.Empty)
+                        + (response.JobStarted == false && response.Message is { Length: > 0 } message ? " " + char.ToUpper(message[0], Format.Russian) + message[1..] + "." : string.Empty)
                         + (problem is null ? string.Empty : $" НЕ СОХРАНЁН В НАСТРОЙКАХ ({problem}): после перезапуска записи вернётся прежний.");
+    }
+
+    /// <summary>Окно запустило задачу записи: её итог виден и после конца, пока не начнётся чужая.</summary>
+    private void OwnJob(bool started)
+    {
+        _ownJob = started;
+        _ownJobAt = started ? DateTime.UtcNow : null;
     }
 
     private async Task UpdateRecorderAsync()
@@ -782,7 +833,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         _recorderNote = response.Ok
             ? "Запись перезапускается на версии окна: перерыв 10–20 секунд виден в журнале качества."
             : "Запись не обновлена: " + response.Error;
-        if (response.Ok) _recorderOld = false;
+        if (response.Ok) _protocolOld = false;
         Refresh();
     }
 }

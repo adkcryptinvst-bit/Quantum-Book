@@ -268,7 +268,7 @@ internal sealed class AppFlow
         }
 
         var budgetGb = _recorder.Latest?.Storage?.Budget is { } budget ? (int)(budget.BudgetBytes >> 30) : _settings.DiskBudgetGb;
-        var model = new DataViewModel(_recorder, _updates, budgetGb, SaveBudget);
+        var model = new DataViewModel(_recorder, _updates, budgetGb, SaveBudget, _paths.LogsDirectory);
         var window = new DataWindow { DataContext = model };
         window.Closed += (_, _) =>
         {
@@ -283,13 +283,16 @@ internal sealed class AppFlow
 
     /// <summary>
     /// Бюджет диска из окна «Данные» — в настройки: запись берёт его сразу (TD32), а при следующем запуске читает отсюда.
-    /// <see langword="null"/> — сохранено, иначе почему нет.
+    /// Настройки читаются заново: значок записи мог поменять свои (сон, автозапуск). Файл испорчен — не трогаем, чтобы
+    /// не затереть его настройками по умолчанию. <see langword="null"/> — сохранено, иначе почему нет.
     /// </summary>
     private string? SaveBudget(int gb)
     {
         try
         {
-            var next = _settings with { DiskBudgetGb = gb };
+            var (current, problem) = _settingsStore.Load();
+            if (problem is not null) return problem;
+            var next = (File.Exists(_settingsStore.FilePath) ? current : _settings) with { DiskBudgetGb = gb };
             _settingsStore.Save(next);
             _settings = next;
             return null;

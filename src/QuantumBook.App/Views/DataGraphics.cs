@@ -13,6 +13,7 @@ internal static class DataBrushes
     public static readonly IImmutableSolidColorBrush Recorded = new ImmutableSolidColorBrush(Color.Parse("#3FB8FF"));
     public static readonly IImmutableSolidColorBrush Filled = new ImmutableSolidColorBrush(Color.Parse("#B48CFF"));
     public static readonly IImmutableSolidColorBrush Missing = new ImmutableSolidColorBrush(Color.Parse("#FFD45E"));
+    public static readonly IImmutableSolidColorBrush Unknown = new ImmutableSolidColorBrush(Color.Parse("#6B7A90"));
     public static readonly IImmutableSolidColorBrush NoData = new ImmutableSolidColorBrush(Color.Parse("#1C3354"));
     public static readonly IImmutableSolidColorBrush Ahead = new ImmutableSolidColorBrush(Color.Parse("#0B1729"));
     public static readonly IImmutableSolidColorBrush Track = new ImmutableSolidColorBrush(Color.Parse("#12243D"));
@@ -24,8 +25,9 @@ internal static class DataBrushes
 }
 
 /// <summary>
-/// Полоса суток 00–24 потока: запись — голубая, дозаполнено из архива — фиолетовая, пропуск — жёлтый (поверх записи;
-/// самые короткие пропуск и дозаполнение видны хотя бы в 2 пикселя), нет данных — тёмно-синяя, ещё не видно каталогу (сегодня) — фон.
+/// Полоса суток 00–24 потока: запись — голубая, дозаполнено из архива — фиолетовая (поверх пропуска), пропуск — жёлтый
+/// (поверх записи; самые короткие пропуск и дозаполнение видны хотя бы в 2 пикселя), данные есть, но дыры ещё не
+/// посчитаны — серая, нет данных — тёмно-синяя, ещё не видно каталогу (сегодня) — фон.
 /// Тонкие тёмные линии — каждые 6 часов.
 /// </summary>
 public sealed class DayStrip : Control
@@ -58,6 +60,7 @@ public sealed class DayStrip : Control
                 StripKind.Recorded => DataBrushes.Recorded,
                 StripKind.Filled => DataBrushes.Filled,
                 StripKind.Missing => DataBrushes.Missing,
+                StripKind.Unknown => DataBrushes.Unknown,
                 _ => DataBrushes.Ahead,
             };
             context.FillRectangle(brush, new Rect(Math.Min(x, width - w), 0, w, height));
