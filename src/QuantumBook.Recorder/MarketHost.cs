@@ -23,6 +23,7 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
     private VenueSession? _session;
     private string? _startup = "загрузка спецификации инструмента…";
     private string? _rebuild;
+    private string? _completeness = "сверка с архивом биржи: первый проход через 5 минут после запуска записи";
     private InstrumentSpec? _cachedSpec;
 
     public InstrumentId Id { get; } = id;
@@ -56,6 +57,13 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
     {
         get => Volatile.Read(ref _rebuild);
         set => Volatile.Write(ref _rebuild, value);
+    }
+
+    /// <summary>Сверка прошлых дней с архивом биржи и дозаполнение (план 4А.8): что идёт или чем кончился последний проход.</summary>
+    public string? Completeness
+    {
+        get => Volatile.Read(ref _completeness);
+        set => Volatile.Write(ref _completeness, value);
     }
 
     public string Name => Id.Venue switch
@@ -95,6 +103,8 @@ public sealed class MarketHost : IAsyncDisposable
     private BudgetSnapshot? _budget; // только под _catalogGate
     private readonly Dictionary<(InstrumentId, DateOnly), (string Key, bool Settled)> _settled = []; // только под _catalogGate
     private Task _catalogLoop = Task.CompletedTask;
+    private readonly ArchiveBackfill _backfill;
+    private Task _backfillLoop = Task.CompletedTask;
     private StorageSnapshot _storage = new(null, "каталог хранилища: первая проверка через 2 минуты после запуска записи", false, null);
 
     /// <param name="version">Версия программы для заголовка User-Agent запросов к биржам (например <c>0.4.12</c>).</param>
@@ -108,6 +118,7 @@ public sealed class MarketHost : IAsyncDisposable
         _userAgent = "QuantumBook/" + version;
         _rest = new HttpRestTransport(_clock, _userAgent);
         _quality = new QualityLog(logsDirectory, dataRoot);
+        _backfill = new ArchiveBackfill(dataRoot, Path.Combine(logsDirectory, "reports"), _catalogGate, DownloadProblem, userAgent: _userAgent);
         Venues = [.. Instruments.Select(id => new MarketVenue(id, new RawJournalWriter(dataRoot, id), new MarketStore(dataRoot, id)))];
     }
 
@@ -138,6 +149,95 @@ public sealed class MarketHost : IAsyncDisposable
         }
 
         _catalogLoop = Task.Run(CatalogAsync);
+        _backfillLoop = Task.Run(BackfillAsync);
+    }
+
+    /// <summary>
+    /// Сверка прошлых дней с архивами бирж и дозаполнение (<see cref="ArchiveBackfill"/>): через 5 минут после запуска,
+    /// потом раз в час. Биржи по очереди — одно скачивание за раз. Сбой — видимая строка в «Диагностике».
+    /// </summary>
+    private async Task BackfillAsync()
+    {
+        var wait = ArchiveBackfill.FirstPass;
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(wait, _stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            foreach (var venue in Venues)
+            {
+                try
+                {
+                    await BackfillOnceAsync(venue, only: null, force: false, progress: null).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception exception) when (exception is not OutOfMemoryException)
+                {
+                    // Уже показано строкой инструмента (BackfillOnceAsync); другая биржа сверяется дальше.
+                }
+            }
+
+            wait = ArchiveBackfill.Interval;
+        }
+    }
+
+    private async Task<BackfillPass?> BackfillOnceAsync(MarketVenue venue, DateOnly? only, bool force, IProgress<string>? progress)
+    {
+        var spec = venue.Session?.Spec ?? InstrumentLoader.ReadCache(_dataRoot, venue.Id);
+        if (spec is null)
+        {
+            venue.Completeness = "сверка с архивом отложена: нет спецификации инструмента";
+            return null;
+        }
+
+        var previous = venue.Completeness;
+        var report = new InlineProgress(message =>
+        {
+            venue.Completeness = "сверка с архивом: " + message;
+            progress?.Report($"{venue.Name}: {message}");
+        });
+        try
+        {
+            var pass = await _backfill.RunAsync(spec, only, force, report, _stop.Token).ConfigureAwait(false);
+            venue.Completeness = _backfill.Status(pass);
+            return pass;
+        }
+        catch (OperationCanceledException)
+        {
+            venue.Completeness = previous;
+            throw;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // Сбой прохода — строка в «Диагностике»; следующий проход — по расписанию.
+            venue.Completeness = "сверка с архивом не удалась: " + exception.Message;
+            throw;
+        }
+    }
+
+    /// <summary>Почему сейчас не качаем архивы: бюджет диска с 95 % или на диске меньше 20 ГБ (план 4А.8).</summary>
+    private string? DownloadProblem()
+    {
+        if (DiskBudget.FreeBytes(_dataRoot) is { } free && free < DiskBudget.LowDiskBytes)
+        {
+            return $"на диске свободно {StorageText.Gigabytes(free)} ГБ (меньше {DiskBudget.LowDiskBytes >> 30} ГБ)";
+        }
+
+        if (Storage.Budget is { BudgetBytes: > 0 } budget && budget.UsedBytes * 100 >= budget.BudgetBytes * DiskBudget.ActPercent)
+        {
+            return $"бюджет диска занят на {DiskBudget.Percent(budget.UsedBytes, budget.BudgetBytes)} % (с {DiskBudget.ActPercent} % не качаем)";
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -536,32 +636,24 @@ public sealed class MarketHost : IAsyncDisposable
         }).ConfigureAwait(false);
     }
 
-    /// <summary>«Проверить полноту за вчера» для каждой биржи.</summary>
-    public async Task<IReadOnlyList<(MarketVenue Venue, CompletenessRun? Run, string? Problem)>> CheckCompletenessAsync(DateOnly day, IProgress<string>? progress)
+    /// <summary>
+    /// «Проверить полноту за вчера»: сверка дня с архивом и дозаполнение по каждой бирже заново, даже если день уже
+    /// сверен (<see cref="ArchiveBackfill.RunAsync"/> с <c>force</c>).
+    /// </summary>
+    public async Task<IReadOnlyList<(MarketVenue Venue, BackfillPass? Pass, string? Problem)>> CheckCompletenessAsync(DateOnly day, IProgress<string>? progress)
     {
-        var results = new List<(MarketVenue, CompletenessRun?, string?)>();
-        using var downloader = new ArchiveDownloader(userAgent: _userAgent);
+        var results = new List<(MarketVenue, BackfillPass?, string?)>();
         foreach (var venue in Venues)
         {
-            var spec = venue.Session?.Spec ?? InstrumentLoader.ReadCache(_dataRoot, venue.Id);
-            if (spec is null)
+            try
             {
-                results.Add((venue, null, "нет спецификации инструмента"));
-                continue;
+                var pass = await BackfillOnceAsync(venue, day, force: true, progress).ConfigureAwait(false);
+                results.Add((venue, pass, pass is null ? venue.Completeness : null));
             }
-
-            var run = await Task.Run(() => CompletenessRunner.RunAsync(
-                spec,
-                day,
-                (from, to) => RawJournalReader.ReadRange(_dataRoot, venue.Id, from, to)
-                    .Where(r => r.Kind == ActorInputKind.Frame)
-                    .Select(r => r.ToFrame()),
-                downloader,
-                Path.Combine(_dataRoot, "tmp"),
-                Path.Combine(_logs, "reports"),
-                progress,
-                _stop.Token)).ConfigureAwait(false);
-            results.Add((venue, run, null));
+            catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
+            {
+                results.Add((venue, null, exception.Message));
+            }
         }
 
         return results;
@@ -587,11 +679,11 @@ public sealed class MarketHost : IAsyncDisposable
 
         await _quality.DisposeAsync().ConfigureAwait(false);
 
-        // Каталог — после того, как журнал и хранилище дописаны: проверка видит отмену на ближайшем блоке, но ждать её
-        // перед сбросом рыночных данных нельзя (окно остановки — 10 с).
+        // Каталог и сверка с архивом — после того, как журнал и хранилище дописаны: они видят отмену на ближайшем блоке
+        // или сделке, но ждать их перед сбросом рыночных данных нельзя (окно остановки — 10 с).
         try
         {
-            await _catalogLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await Task.WhenAll(_catalogLoop, _backfillLoop).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is TimeoutException or OperationCanceledException)
         {
@@ -604,6 +696,7 @@ public sealed class MarketHost : IAsyncDisposable
             _catalogGate.Release();
         }
 
+        _backfill.Dispose();
         _rest.Dispose();
         _stop.Dispose();
     }

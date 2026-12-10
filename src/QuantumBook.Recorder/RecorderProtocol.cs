@@ -190,7 +190,7 @@ public sealed record BudgetSnapshot(
 /// <summary>Файл в строке бюджета: что, сколько, когда удалён и почему не удалён (<paramref name="Error"/>).</summary>
 public sealed record BudgetLine(string What, long Bytes, DateTime? AtUtc = null, string? Error = null);
 
-public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null, string? Rebuild = null);
+public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null, string? Rebuild = null, string? Completeness = null);
 
 public sealed record SessionSnapshot(
     string SpecSource,

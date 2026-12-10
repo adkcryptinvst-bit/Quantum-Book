@@ -1,5 +1,6 @@
+using System.IO.Compression;
 using System.Net;
-using System.Text;
+using System.Security.Cryptography;
 using QuantumBook.MarketData.Instruments;
 using QuantumBook.MarketData.Pipeline;
 
@@ -90,80 +91,98 @@ public sealed class ArchiveDownloader : IDisposable
     public void Dispose() => _http.Dispose();
 }
 
-/// <summary>Итог запуска «Проверить полноту»: отчёт или причина, почему его нет.</summary>
-public sealed record CompletenessRun(ArchiveFetch Fetch, CompletenessResult? Result, string? ReportPath);
+/// <summary>Скачанный и проверенный дневной архив биржи во временной папке.</summary>
+public sealed record DownloadedArchive(Uri Source, string Path, long Bytes, string Sha256, string Check);
 
 /// <summary>
-/// «Проверить полноту за вчера»: скачать архив дня (Binance — с проверкой SHA-256), прочитать наши сделки из
-/// сырого журнала тем же декодером, что вживую, сверить и записать отчёт Markdown. Временный архив удаляется.
+/// Скачивание дневного архива сделок для сверки (план 4А.8): во временную папку, с проверкой целостности — у Binance
+/// SHA-256 по <c>.CHECKSUM</c> биржи (без него архив не используется), у Bybit контрольной суммы нет, поэтому GZIP
+/// распаковывается целиком (проверка CRC-32 и длины в конце файла). Испорченный файл удаляется.
 /// </summary>
-public static class CompletenessRunner
+public static class ArchiveFetcher
 {
-    /// <summary>Запас по времени получения вокруг дня: кадр, полученный после полуночи, может нести сделку прошлого дня.</summary>
-    public const long JournalMarginUs = 10L * 60 * 1_000_000;
-
-    public static async Task<CompletenessRun> RunAsync(
+    public static async Task<(ArchiveFetch Fetch, DownloadedArchive? Archive)> DownloadAsync(
         InstrumentSpec spec,
         DateOnly day,
-        Func<long, long, IEnumerable<RawFrame>> journal,
         ArchiveDownloader downloader,
         string tempDirectory,
-        string reportDirectory,
-        IProgress<string>? progress = null,
-        CancellationToken cancel = default)
+        CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        ArgumentNullException.ThrowIfNull(journal);
         ArgumentNullException.ThrowIfNull(downloader);
         var uri = TradeArchives.DailyUri(spec.Id, day);
         var temp = Path.Combine(tempDirectory, Path.GetFileName(uri.AbsolutePath));
+        var keep = false;
         try
         {
-            progress?.Report($"Скачиваю {uri}");
-            var fetch = await downloader.DownloadAsync(uri, temp, cancel).ConfigureAwait(false);
-            if (fetch.State != ArchiveFetchState.Ok) return new CompletenessRun(fetch, null, null);
-
-            using var file = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
-            string? checksum = null;
+            string? checksumText = null;
             if (TradeArchives.ChecksumUri(spec.Id, day) is { } checksumUri)
             {
+                // Сначала контрольная сумма: без неё большой архив качать незачем.
                 var (checksumFetch, text) = await downloader.GetTextAsync(checksumUri, cancel).ConfigureAwait(false);
                 if (checksumFetch.State != ArchiveFetchState.Ok || text is null)
                 {
-                    checksum = "контрольная сумма недоступна: " + checksumFetch.Message;
+                    return (checksumFetch with { Message = "контрольная сумма архива: " + checksumFetch.Message }, null);
                 }
-                else if (TradeArchives.ChecksumMatches(file, text))
+
+                checksumText = text;
+            }
+
+            var fetch = await downloader.DownloadAsync(uri, temp, cancel).ConfigureAwait(false);
+            if (fetch.State != ArchiveFetchState.Ok) return (fetch, null);
+
+            string check;
+            string sha;
+            long bytes;
+            using (var file = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16))
+            {
+                bytes = file.Length;
+                sha = Convert.ToHexStringLower(await SHA256.HashDataAsync(file, cancel).ConfigureAwait(false));
+                if (checksumText is not null)
                 {
-                    checksum = "SHA-256 совпала";
+                    var expected = checksumText.Trim().Split(' ', 2)[0];
+                    if (!string.Equals(expected, sha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return (new ArchiveFetch(ArchiveFetchState.Failed, "SHA-256 архива не совпала с CHECKSUM биржи — файл повреждён"), null);
+                    }
+
+                    check = "SHA-256 совпала с CHECKSUM биржи";
                 }
                 else
                 {
-                    return new CompletenessRun(new ArchiveFetch(ArchiveFetchState.Failed, "SHA-256 архива не совпала с CHECKSUM биржи — файл повреждён"), null, null);
+                    file.Position = 0;
+                    try
+                    {
+                        using var unzip = new GZipStream(file, CompressionMode.Decompress, leaveOpen: true);
+                        await unzip.CopyToAsync(Stream.Null, cancel).ConfigureAwait(false);
+                    }
+                    catch (InvalidDataException exception)
+                    {
+                        return (new ArchiveFetch(ArchiveFetchState.Failed, "архив повреждён (GZIP не распаковывается: " + exception.Message + ")"), null);
+                    }
+
+                    check = "GZIP цел (контрольной суммы у биржи нет)";
                 }
             }
 
-            progress?.Report("Читаю нашу запись из журнала");
-            var dayStart = Completeness.DayStartUs(day);
-            var ours = Completeness.CollectOurs(spec, day, journal(dayStart - JournalMarginUs, dayStart + 86_400_000_000L + JournalMarginUs));
-
-            progress?.Report("Сверяю с архивом");
-            var stats = new ArchiveParseStats();
-            var result = Completeness.Compare(spec, day, TradeArchives.Read(spec, file, stats), ours, stats, uri.ToString(), checksum);
-
-            Directory.CreateDirectory(reportDirectory);
-            var report = Path.Combine(reportDirectory, $"completeness-{CanonicalNames.Of(spec.Id.Venue)}-{spec.Id.Symbol}-{day:yyyy-MM-dd}.md");
-            await File.WriteAllTextAsync(report, Completeness.ToMarkdown(result), new UTF8Encoding(false), cancel).ConfigureAwait(false);
-            return new CompletenessRun(fetch, result, report);
+            keep = true;
+            return (fetch, new DownloadedArchive(uri, temp, bytes, sha, check));
         }
         finally
         {
-            try
-            {
-                if (File.Exists(temp)) File.Delete(temp);
-            }
-            catch (IOException)
-            {
-            }
+            if (!keep) Delete(temp);
+        }
+    }
+
+    public static void Delete(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Останется во временной папке: её чистит следующая сверка и бюджет диска через сутки.
         }
     }
 }

@@ -145,6 +145,28 @@ public sealed class JournalRebuildTests : IDisposable
     }
 
     [Fact]
+    public async Task Дозаполнение_из_архива_не_делает_день_неполным_и_не_запускает_пересборку()
+    {
+        var session = Session(Specs.Day + 3_600_000_000, 1000, 100);
+        await WriteJournal(session);
+        await RecordLive(session); // живая запись с начала журнала
+        foreach (var file in Directory.GetFiles(SegmentFormat.DayDirectory(_root, Spec.Id, Day))) File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddHours(-2));
+        File.SetLastWriteTimeUtc(RawJournalFormat.FilePath(_root, Spec.Id, Day), DateTime.UtcNow.AddHours(-2));
+        Assert.Empty(JournalRebuild.Plan(_root, Spec.Id, Day.AddDays(1), DateTime.UtcNow));
+        Assert.Contains(Day, JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+
+        // Дозаполнение начинается с недостающей сделки вечером (и только что записано) — это не поздний старт записи.
+        using (var fill = TradeFillWriter.Begin(_root, Spec.Id, Day, "agg"))
+        {
+            fill.Add(Exchanges.Archive.TradeArchives.ToEvent(Spec, new Exchanges.Archive.ArchiveTrade(5000, Specs.Day + (20 * 3_600_000_000L), 600_000, 10, Aggressor.Buy, "5000")));
+            fill.Commit();
+        }
+
+        Assert.Empty(JournalRebuild.Plan(_root, Spec.Id, Day.AddDays(1), DateTime.UtcNow));
+        Assert.Contains(Day, JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+    }
+
+    [Fact]
     public async Task День_перехода_пересобирается_до_живой_записи_и_ставится_первым()
     {
         var before = Session(Specs.Day + 3_600_000_000, 1000, 100);

@@ -510,8 +510,10 @@ public sealed class MarketCatalog : IDisposable
             if (gapProblem is not null) problem = problem is null ? gapProblem : $"{problem}; {gapProblem}";
         }
 
+        // Дозаполнение из архива биржи (trade-agg.archive.qbt): вариант потока тот же, источник — архив.
+        var source = SegmentFormat.IsArchiveVariant(place.Variant, out var variant) ? CatalogSource.Archive : CatalogSource.Recorded;
         var entry = new CatalogFile(
-            relative, place.Kind, place.Instrument, place.Day, place.Variant, CatalogSource.Recorded,
+            relative, place.Kind, place.Instrument, place.Day, variant, source,
             bytes, modified, blocks, records, valid, first, last, problem, closed, sha, now, head, shaBytes);
         Save(entry, gaps);
         return entry;
@@ -970,7 +972,7 @@ public sealed class MarketCatalog : IDisposable
             "fixtures" => CatalogCategory.Fixtures,
             "tmp" => CatalogCategory.Temp,
             ".rebuild" => CatalogCategory.Rebuild,
-            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName || name == RemovalHistory.FileName) => CatalogCategory.Instruments,
+            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName || name == RemovalHistory.FileName || name == CompletenessLog.FileName) => CatalogCategory.Instruments,
             _ when parts.Length == 4 && name == "rebuild.json" => CatalogCategory.Rebuild,
             _ => CatalogCategory.Other,
         };
