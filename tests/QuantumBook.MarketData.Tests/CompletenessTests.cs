@@ -985,7 +985,9 @@ public sealed class CompletenessTests : IDisposable
         File.WriteAllBytes(fill, bytes);
         var mark = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, Saved(Zip("c.csv", BinanceDay(Enumerable.Range(1, 30).Append(50).Append(51))), "c.zip"), DateTime.UtcNow, catalog.Forget, TestContext.Current.CancellationToken);
         Assert.Null(mark.Problem);
-        Assert.True(new FileInfo(fill).Length < bytes.Length); // собранный заново файл короче: одна пачка вместо двух
+        // Собран заново: цел, те же 5 сделок одной пачкой (блоки — по скачкам времени, как у живой записи).
+        Assert.NotEqual(bytes, File.ReadAllBytes(fill));
+        Assert.Equal((null, 5L), (SegmentReader.Scan(fill).Problem, SegmentReader.Scan(fill).Records));
 
         catalog.Refresh(full: true, cancel: TestContext.Current.CancellationToken);
         Assert.Null(catalog.Files().Single(f => f.Path.EndsWith(".archive.qbt", StringComparison.Ordinal)).Problem);

@@ -54,9 +54,83 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
             RecorderOp.Restart => Restart(request.Exe),
             RecorderOp.Stop => Stop(),
             RecorderOp.CheckStorage => StartJob("Проверяю хранилище полностью…", CheckStorageAsync),
+            RecorderOp.Calendar => Calendar(request.From, request.To),
+            RecorderOp.Day => Day(request.Instrument, request.Day),
+            RecorderOp.SetBudget => SetBudget(request.BudgetGb),
             _ => RecorderResponse.Fail($"неизвестный запрос {request.Op}"),
         };
     }
+
+    private const string CatalogNotReady = "каталог хранилища ещё не проверен (первая проверка — через 2 минуты после запуска записи) или собирается заново";
+
+    /// <summary>Самый длинный календарь за один запрос (окно просит месяц).</summary>
+    public const int MaxCalendarDays = 62;
+
+    private RecorderResponse Calendar(string? fromText, string? toText)
+    {
+        if (!TryDay(fromText, out var from) || !TryDay(toText, out var to) || to < from || to.DayNumber - from.DayNumber >= MaxCalendarDays)
+        {
+            return RecorderResponse.Fail($"нужны дни from ≤ to в виде yyyy-MM-dd, не больше {MaxCalendarDays} дней");
+        }
+
+        try
+        {
+            return _host.Calendar(from, to) is { } calendar
+                ? new RecorderResponse { Ok = true, Calendar = calendar.View, Removals = calendar.Removals }
+                : RecorderResponse.Fail(CatalogNotReady);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            return RecorderResponse.Fail("каталог не прочитан: " + exception.Message);
+        }
+    }
+
+    private RecorderResponse Day(string? instrumentText, string? dayText)
+    {
+        if (!TryDay(dayText, out var day)) return RecorderResponse.Fail("нужен день в виде yyyy-MM-dd");
+        if (!MarketData.Instruments.InstrumentId.TryParse(instrumentText, out var instrument) || !MarketHost.Instruments.Contains(instrument))
+        {
+            return RecorderResponse.Fail("неизвестный инструмент: " + instrumentText);
+        }
+
+        try
+        {
+            return _host.Day(instrument, day) is { } view
+                ? new RecorderResponse { Ok = true, DayView = view.View, Report = view.Report }
+                : RecorderResponse.Fail(CatalogNotReady);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            return RecorderResponse.Fail("каталог не прочитан: " + exception.Message);
+        }
+    }
+
+    /// <summary>Пределы бюджета — как при первом запуске.</summary>
+    public const int MinBudgetGb = Core.Profile.AppSettings.MinDiskBudgetGb;
+    public const int MaxBudgetGb = Core.Profile.AppSettings.MaxDiskBudgetGb;
+
+    /// <summary>
+    /// Новый бюджет диска сразу (TD32). Настройку сохраняет окно. Если можно — сразу проверка каталога: она и применит
+    /// бюджет (удаление с 95 %); идёт другая задача — бюджет применится обычной проверкой (не позже чем через 10 минут).
+    /// </summary>
+    private RecorderResponse SetBudget(int? gb)
+    {
+        if (gb is not { } value || value < MinBudgetGb || value > MaxBudgetGb) return RecorderResponse.Fail($"бюджет диска — целое число от {MinBudgetGb} до {MaxBudgetGb} ГБ");
+        _host.SetBudget(value);
+        var started = StartJob($"Бюджет диска {value} ГБ: проверяю каталог…", async (progress, cancel) =>
+        {
+            var result = await _host.RefreshCatalogAsync(full: false, new Progress<string>(m => progress.Report($"Бюджет диска {value} ГБ: {m}")), cancel).ConfigureAwait(false);
+            return $"Бюджет диска {value} ГБ применён. " + StorageText.Result(result);
+        });
+        return new RecorderResponse
+        {
+            Ok = true,
+            Message = started.Ok ? $"бюджет диска {value} ГБ" : $"бюджет диска {value} ГБ; применится при обычной проверке каталога (не позже чем через 10 минут)",
+        };
+    }
+
+    private static bool TryDay(string? text, out DateOnly day)
+        => DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out day);
 
     public RecorderSnapshot Snapshot()
     {
@@ -341,7 +415,7 @@ public static class SnapshotBuilder
                 s.Latest is { } frame ? Frame(frame) : null);
         }
 
-        return new VenueSnapshot(venue.Name, venue.Id.ToString(), venue.Id.Symbol, venue.Startup, venue.Journal.Status, session, venue.Store.Status, venue.Rebuild, venue.Completeness);
+        return new VenueSnapshot(venue.Name, venue.Id.ToString(), venue.Id.Symbol, venue.Startup, venue.Journal.Status, session, venue.Store.Status, venue.Rebuild, venue.Completeness, venue.Queue);
     }
 
     private static FrameSnapshot Frame(InstrumentFrame frame) => new(

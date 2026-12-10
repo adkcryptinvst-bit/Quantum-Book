@@ -24,7 +24,13 @@ public static class SegmentReader
     /// файл проверяется заново целиком. <paramref name="cancel"/> проверяется на каждом блоке: остановка записи не ждёт
     /// конца большого файла.
     /// </summary>
-    public static SegmentScan Scan(string path, SegmentScan? resume, CancellationToken cancel = default)
+    public static SegmentScan Scan(string path, SegmentScan? resume, CancellationToken cancel = default) => Scan(path, resume, null, cancel);
+
+    /// <summary>
+    /// То же с <paramref name="onBlock"/>: вызывается на каждом целом блоке — номер блока от начала файла, наименьшее и
+    /// наибольшее время биржи. Номер 0 при продолжении значит, что файл проверяется заново целиком.
+    /// </summary>
+    public static SegmentScan Scan(string path, SegmentScan? resume, Action<int, long, long>? onBlock, CancellationToken cancel = default)
     {
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
         var length = file.Length;
@@ -35,13 +41,101 @@ public static class SegmentReader
 
         var from = new SegmentScan(path, header, 0, 0, headerLength, length, null, null, null);
         if (resume is { Blocks: > 0 } r && r.Header == header && r.ValidLength > headerLength && r.ValidLength <= length) from = r;
-        var scan = Continue(file, path, length, from, cancel);
+        var scan = Continue(file, path, length, from, onBlock, cancel);
         if (from.ValidLength > headerLength && scan.ValidLength == from.ValidLength && scan.Problem is { } problem && !IsUnfinished(problem))
         {
-            scan = Continue(file, path, length, new SegmentScan(path, header, 0, 0, headerLength, length, null, null, null), cancel);
+            scan = Continue(file, path, length, new SegmentScan(path, header, 0, 0, headerLength, length, null, null, null), onBlock, cancel);
         }
 
         return scan;
+    }
+
+    /// <summary>
+    /// Только заголовки блоков от начала файла до <paramref name="validLength"/> (уже проверенная часть): номер блока,
+    /// наименьшее и наибольшее время биржи. Данные блоков не читаются — для дыр в данных у файлов, проверенных раньше.
+    /// </summary>
+    public static void WalkBlocks(string path, long validLength, Action<int, long, long> onBlock, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(onBlock);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.RandomAccess);
+        var start = new byte[Math.Min(file.Length, 4096)];
+        file.ReadExactly(start);
+        var position = (long)SegmentFormat.ReadFileHeader(start, out _);
+        if (position < 0) return;
+        var end = Math.Min(validLength, file.Length);
+        var head = new byte[SegmentFormat.BlockHeaderSize];
+        var index = 0;
+        while (end - position >= SegmentFormat.BlockHeaderSize)
+        {
+            cancel.ThrowIfCancellationRequested();
+            file.Position = position;
+            file.ReadExactly(head);
+            if (!SegmentFormat.TryReadBlockHeader(head, out var block) || end - position - SegmentFormat.BlockHeaderSize < block.CompressedLength) return;
+            onBlock(index++, block.FirstTimeUs, block.LastTimeUs);
+            position += SegmentFormat.BlockHeaderSize + block.CompressedLength;
+        }
+    }
+
+    /// <summary>
+    /// Заголовки блоков в последних <paramref name="tailBytes"/> байтах файла, без обхода с начала (запуск записи после
+    /// сбоя не ждёт десятков тысяч заголовков). В хвосте ищется цепочка заголовков, которая доходит до конца файла
+    /// (последний блок может быть недописан); её первый блок сверяется по CRC, у всех проверяются резерв и время (день
+    /// файла ± сутки). Цепочки нет (испорченный хвост, блок больше хвоста) — <see langword="false"/>: тогда — с начала.
+    /// </summary>
+    public static bool WalkTail(string path, long tailBytes, Action<long, long> onBlock)
+    {
+        ArgumentNullException.ThrowIfNull(onBlock);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.RandomAccess);
+        var length = file.Length;
+        var start = new byte[Math.Min(length, 4096)];
+        file.ReadExactly(start);
+        var headerEnd = SegmentFormat.ReadFileHeader(start, out var header);
+        if (headerEnd < 0) return false;
+        var from = Math.Max(headerEnd, length - tailBytes);
+        var buffer = new byte[length - from];
+        file.Position = from;
+        file.ReadExactly(buffer);
+        var dayStart = (header.Day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc) - DateTime.UnixEpoch).Ticks / 10;
+        var (low, high) = (dayStart - 86_400_000_000, dayStart + (2 * 86_400_000_000));
+        for (var i = 0; i + SegmentFormat.BlockHeaderSize <= buffer.Length; i++)
+        {
+            if (BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(i)) != SegmentFormat.BlockMagic) continue;
+            if (from + i != headerEnd && !Anchored(buffer, i)) continue;
+            if (!Chain(buffer, i, low, high, null)) continue;
+            Chain(buffer, i, low, high, onBlock);
+            return true;
+        }
+
+        return from == headerEnd && buffer.Length < SegmentFormat.BlockHeaderSize; // файл без блоков (или только начатый) — блоков нет
+    }
+
+    /// <summary>Первый блок цепочки целиком в хвосте и сходится по CRC.</summary>
+    private static bool Anchored(byte[] buffer, int at)
+    {
+        if (!SegmentFormat.TryReadBlockHeader(buffer.AsSpan(at, SegmentFormat.BlockHeaderSize), out var block)) return false;
+        if (buffer.Length - at - SegmentFormat.BlockHeaderSize < block.CompressedLength) return false;
+        var head = buffer.AsSpan(at, SegmentFormat.BlockHeaderSize);
+        return SegmentFormat.Crc(head[..SegmentFormat.CrcOffset], buffer.AsSpan(at + SegmentFormat.BlockHeaderSize, block.CompressedLength)) == block.Crc;
+    }
+
+    /// <summary>Цепочка заголовков от <paramref name="at"/> до конца буфера: хотя бы один целый блок, конец — точно или недописанный блок.</summary>
+    private static bool Chain(byte[] buffer, int at, long low, long high, Action<long, long>? onBlock)
+    {
+        long position = at;
+        var blocks = 0;
+        while (buffer.Length - position >= SegmentFormat.BlockHeaderSize)
+        {
+            var head = buffer.AsSpan((int)position, SegmentFormat.BlockHeaderSize);
+            if (!SegmentFormat.TryReadBlockHeader(head, out var block) || BinaryPrimitives.ReadUInt32LittleEndian(head[36..]) != 0) return false;
+            if (block.FirstTimeUs > block.LastTimeUs || block.FirstTimeUs < low || block.LastTimeUs > high) return false;
+            var next = position + SegmentFormat.BlockHeaderSize + block.CompressedLength;
+            if (next > buffer.Length) break; // последний блок недописан (сбой посреди записи)
+            onBlock?.Invoke(block.FirstTimeUs, block.LastTimeUs);
+            blocks++;
+            position = next;
+        }
+
+        return blocks > 0;
     }
 
     /// <summary>Незаконченный последний блок: у файла, в который ещё пишут, это не ошибка, а блок в пути на диск.</summary>
@@ -50,7 +144,7 @@ public static class SegmentReader
     internal const string UnfinishedHeader = "незаконченный заголовок блока";
     internal const string UnfinishedBlock = "незаконченный блок";
 
-    private static SegmentScan Continue(FileStream file, string path, long length, SegmentScan from, CancellationToken cancel)
+    private static SegmentScan Continue(FileStream file, string path, long length, SegmentScan from, Action<int, long, long>? onBlock, CancellationToken cancel)
     {
         var blocks = from.Blocks;
         var records = from.Records;
@@ -91,6 +185,7 @@ public static class SegmentReader
                 break;
             }
 
+            onBlock?.Invoke(blocks, block.FirstTimeUs, block.LastTimeUs);
             blocks++;
             records += block.Count;
             first = first is null ? block.FirstTimeUs : Math.Min(first.Value, block.FirstTimeUs);
@@ -352,6 +447,9 @@ internal sealed class SegmentAppender : IDisposable
 
     public long RawBytes => _block.WrittenCount;
 
+    /// <summary>Время биржи последней записи текущего блока (при пустом блоке — не имеет смысла).</summary>
+    public long LastAddedUs { get; private set; }
+
     public static SegmentAppender Open(string path, SegmentKind kind, InstrumentId id, DateOnly day, string variant, int zstdLevel)
     {
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
@@ -409,6 +507,7 @@ internal sealed class SegmentAppender : IDisposable
         }
 
         write(_codec, _block);
+        LastAddedUs = timeUs;
         _firstUs = Math.Min(_firstUs, timeUs);
         _lastUs = Math.Max(_lastUs, timeUs);
         _count++;

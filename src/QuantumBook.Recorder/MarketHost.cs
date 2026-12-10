@@ -59,6 +59,15 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
         set => Volatile.Write(ref _rebuild, value);
     }
 
+    /// <summary>Очередь загрузок архивов (план 4А.9): что качается, какие дни ждут, почему проход остановлен.</summary>
+    public ArchiveDownloads? Queue
+    {
+        get => Volatile.Read(ref _queue);
+        set => Volatile.Write(ref _queue, value);
+    }
+
+    private ArchiveDownloads? _queue;
+
     /// <summary>Сверка прошлых дней с архивом биржи и дозаполнение (план 4А.8): что идёт или чем кончился последний проход.</summary>
     public string? Completeness
     {
@@ -98,7 +107,8 @@ public sealed class MarketHost : IAsyncDisposable
     private readonly string _userAgent;
     private readonly SemaphoreSlim _catalogGate = new(1, 1);
     private MarketCatalog? _catalog;
-    private readonly long _budgetBytes;
+    private MarketCatalog? _shown; // каталог для окна «Данные»: только после законченной проверки (Volatile)
+    private long _budgetBytes; // меняет окно «Данные» (SetBudget); читается через Volatile
     private readonly List<BudgetLine> _removedRecently = []; // только под _catalogGate
     private BudgetSnapshot? _budget; // только под _catalogGate
     private readonly Dictionary<(InstrumentId, DateOnly), (string Key, bool Settled)> _settled = []; // только под _catalogGate
@@ -204,24 +214,93 @@ public sealed class MarketHost : IAsyncDisposable
         var report = new InlineProgress(message =>
         {
             venue.Completeness = "сверка с архивом: " + message;
+            venue.Queue = (venue.Queue ?? new ArchiveDownloads(null, [], null, null)) with { Running = message };
             progress?.Report($"{venue.Name}: {message}");
         });
         try
         {
             var pass = await _backfill.RunAsync(spec, only, force, report, _stop.Token).ConfigureAwait(false);
             venue.Completeness = _backfill.Status(pass);
+            venue.Queue = QueueAfter(venue.Queue, pass, only, DateTime.UtcNow);
             return pass;
         }
         catch (OperationCanceledException)
         {
             venue.Completeness = previous;
+            if (venue.Queue is { } queue) venue.Queue = queue with { Running = null };
             throw;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // Сбой прохода — строка в «Диагностике»; следующий проход — по расписанию.
             venue.Completeness = "сверка с архивом не удалась: " + exception.Message;
+            venue.Queue = (venue.Queue ?? new ArchiveDownloads(null, [], null, null)) with { Running = null, Stopped = "проход не удался: " + exception.Message };
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Очередь после прохода: полный проход заменяет список ждущих дней, проход одного дня («Проверить полноту») —
+    /// только строку этого дня.
+    /// </summary>
+    internal static ArchiveDownloads QueueAfter(ArchiveDownloads? before, BackfillPass pass, DateOnly? only, DateTime utcNow)
+    {
+        var waiting = pass.Days.Where(d => d.Mark is null).Select(d => new ArchiveWaitingDay(d.Day, d.Text)).ToList();
+        if (only is { } day && before is not null)
+        {
+            waiting = [.. before.Waiting.Where(w => w.Day != day).Concat(waiting).OrderByDescending(w => w.Day)];
+            return before with { Running = null, Waiting = waiting, Stopped = pass.Stopped ?? before.Stopped };
+        }
+
+        return new ArchiveDownloads(null, waiting, pass.Stopped, utcNow);
+    }
+
+    /// <summary>Календарь окна «Данные» по каталогу; каталога ещё нет (первая проверка через 2 минуты) — <see langword="null"/>.</summary>
+    public (CalendarView View, IReadOnlyList<RemovedFile> Removals)? Calendar(DateOnly from, DateOnly to)
+    {
+        if (Volatile.Read(ref _shown) is not { Rebuilding: false } catalog) return null; // собирается заново — неполон
+        return (DataCalendar.Build(catalog, Instruments, from, to, DateTime.UtcNow), catalog.RecentRemovals(10));
+    }
+
+    /// <summary>День инструмента подробно и путь отчёта полноты за него (если есть).</summary>
+    public (DayView View, string? Report)? Day(InstrumentId instrument, DateOnly day)
+    {
+        if (Volatile.Read(ref _shown) is not { Rebuilding: false } catalog) return null; // собирается заново — неполон
+        var report = ArchiveBackfill.ReportPath(Path.Combine(_logs, "reports"), instrument, day);
+        return (DataCalendar.Day(catalog, instrument, day, DateTime.UtcNow), File.Exists(report) ? report : null);
+    }
+
+    /// <summary>Бюджет диска, ГБ: с запуска — из настроек, потом — из окна «Данные» (TD32).</summary>
+    public int BudgetGb => (int)(Volatile.Read(ref _budgetBytes) >> 30);
+
+    /// <summary>
+    /// Новый бюджет диска сразу, без перезапуска записи (TD32): действует со следующей проверки каталога, а она
+    /// удаляет самое старое, если с новым бюджетом занято 95 % и больше. Строка «Данные» меняется сразу.
+    /// </summary>
+    public void SetBudget(int gb)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(gb);
+        Volatile.Write(ref _budgetBytes, (long)gb << 30);
+        UpdateStorage(s => s);
+    }
+
+    /// <summary>
+    /// Снимок хранилища меняется только здесь (проверка каталога, её ход, новый бюджет из окна — из разных потоков): без
+    /// потерянных изменений, и бюджет в снимке — всегда действующий (проверка, начатая до нового бюджета, не вернёт старый).
+    /// </summary>
+    private void UpdateStorage(Func<StorageSnapshot, StorageSnapshot> change)
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref _storage);
+            var next = change(current);
+            var bytes = Volatile.Read(ref _budgetBytes);
+            if (next.Budget is { } budget && budget.BudgetBytes != bytes)
+            {
+                next = next with { Budget = budget with { BudgetBytes = bytes, Level = DiskBudget.LevelOf(budget.UsedBytes, bytes), Exceeded = false } };
+            }
+
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _storage, next, current), current)) return;
         }
     }
 
@@ -288,18 +367,18 @@ public sealed class MarketHost : IAsyncDisposable
         if (_catalogGate.CurrentCount == 0)
         {
             const string Waiting = "ждёт окончания пересборки из журнала или другой проверки…";
-            Volatile.Write(ref _storage, Storage with { Status = Waiting });
+            UpdateStorage(s => s with { Status = Waiting });
             progress?.Report(Waiting);
         }
 
         await _catalogGate.WaitAsync(cancel).ConfigureAwait(false);
-        var previous = Storage;
+        var previousStatus = Storage.Status;
         try
         {
-            Volatile.Write(ref _storage, previous with { Running = true, Status = full ? "полная проверка хранилища…" : "проверка каталога…" });
+            UpdateStorage(s => s with { Running = true, Status = full ? "полная проверка хранилища…" : "проверка каталога…" });
             var report = new InlineProgress(message =>
             {
-                Volatile.Write(ref _storage, Storage with { Status = message });
+                UpdateStorage(s => s with { Status = message });
                 progress?.Report(message);
             });
             var result = await Task.Run(() =>
@@ -314,20 +393,22 @@ public sealed class MarketHost : IAsyncDisposable
                 var refresh = _catalog.Refresh(full, report, cancel);
                 return (Refresh: ApplyBudget(_catalog, refresh, report, cancel), Budget: _budget);
             }, cancel).ConfigureAwait(false);
-            Volatile.Write(ref _storage, new StorageSnapshot(result.Refresh.Summary, StorageText.Result(result.Refresh), false, _catalog?.Recovered, result.Budget));
+            UpdateStorage(_ => new StorageSnapshot(result.Refresh.Summary, StorageText.Result(result.Refresh), false, _catalog?.Recovered, result.Budget));
+            Volatile.Write(ref _shown, _catalog);
             return result.Refresh;
         }
         catch (OperationCanceledException)
         {
-            Volatile.Write(ref _storage, previous with { Running = false });
+            UpdateStorage(s => s with { Running = false, Status = previousStatus });
             throw;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // Каталог открывается заново при следующей проверке (если он испорчен — откладывается и собирается заново).
+            Volatile.Write(ref _shown, null);
             _catalog?.Dispose();
             _catalog = null;
-            Volatile.Write(ref _storage, previous with { Running = false, Status = (full ? "полная проверка хранилища не удалась: " : "проверка каталога не удалась: ") + exception.Message });
+            UpdateStorage(s => s with { Running = false, Status = (full ? "полная проверка хранилища не удалась: " : "проверка каталога не удалась: ") + exception.Message });
             throw;
         }
         finally
@@ -365,7 +446,8 @@ public sealed class MarketHost : IAsyncDisposable
         }
         catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
         {
-            _budget = (_budget ?? new BudgetSnapshot(refresh.Summary.TotalBytes, _budgetBytes, null, DiskBudget.LevelOf(refresh.Summary.TotalBytes, _budgetBytes), false, false, [], []))
+            var budgetBytes = Volatile.Read(ref _budgetBytes);
+            _budget = (_budget ?? new BudgetSnapshot(refresh.Summary.TotalBytes, budgetBytes, null, DiskBudget.LevelOf(refresh.Summary.TotalBytes, budgetBytes), false, false, [], []))
                 with { Error = "ошибка: " + exception.Message, Recent = [.. _removedRecently] };
             return refresh;
         }
@@ -382,7 +464,8 @@ public sealed class MarketHost : IAsyncDisposable
             {
                 // Занятое — уже после удаления; что уйдёт следующим, станет видно при следующей проверке.
                 var used = refresh.Summary.TotalBytes;
-                plan = new BudgetPlan(used, _budgetBytes, DiskBudget.FreeBytes(_dataRoot), DiskBudget.LevelOf(used, _budgetBytes), false, [], []);
+                var budgetBytes = Volatile.Read(ref _budgetBytes);
+                plan = new BudgetPlan(used, budgetBytes, DiskBudget.FreeBytes(_dataRoot), DiskBudget.LevelOf(used, budgetBytes), false, [], []);
                 note = "ошибка: " + exception.Message;
             }
         }
@@ -444,7 +527,7 @@ public sealed class MarketHost : IAsyncDisposable
         }
 
         var loose = DiskBudget.IsDriveRoot(_dataRoot) ? [] : refresh.Loose ?? [];
-        return (DiskBudget.Plan(files, loose, refresh.Summary.TotalBytes, _budgetBytes, DiskBudget.FreeBytes(_dataRoot), now, done), note);
+        return (DiskBudget.Plan(files, loose, refresh.Summary.TotalBytes, Volatile.Read(ref _budgetBytes), DiskBudget.FreeBytes(_dataRoot), now, done), note);
     }
 
     private const int RecentShown = 5;
@@ -591,6 +674,9 @@ public sealed class MarketHost : IAsyncDisposable
             // Прежняя версия — в историю до загрузки справочника: загрузка может заменить кэш новой версией.
             venue.CachedSpec = InstrumentLoader.ReadCache(_dataRoot, venue.Id);
             _ = RecordSpecHistory(venue); // сбой виден ниже: вторая попытка вернёт ту же причину
+
+            // Простой записи до этого запуска — отметками в файлах дня (TD27), раньше первой записи нового запуска.
+            var downtime = BeginLiveSession(venue);
             var session = await VenueSession.StartAsync(
                 venue.Id,
                 context,
@@ -599,7 +685,7 @@ public sealed class MarketHost : IAsyncDisposable
                 message => venue.Startup = message,
                 _stop.Token).ConfigureAwait(false);
             venue.Session = session;
-            venue.Startup = $"спецификация: {session.SpecSource}" + RecordSpecHistory(venue);
+            venue.Startup = $"спецификация: {session.SpecSource}" + RecordSpecHistory(venue) + downtime;
         }
         catch (OperationCanceledException)
         {
@@ -607,6 +693,28 @@ public sealed class MarketHost : IAsyncDisposable
         catch (Exception exception) when (exception is NotSupportedException or IOException or UnauthorizedAccessException)
         {
             venue.Startup = "не запущен: " + exception.Message;
+        }
+    }
+
+    /// <summary>
+    /// Начало живой записи в хранилище (<see cref="MarketStore.BeginLiveSession"/>): отметки простоя всех потоков
+    /// инструмента. Потоки — из спецификации в кэше; её нет (первый запуск) — данных до этого тоже нет. Сбой не мешает
+    /// записи: он виден в строке запуска.
+    /// </summary>
+    private string BeginLiveSession(MarketVenue venue)
+    {
+        try
+        {
+            IReadOnlyCollection<StreamKey> streams = venue.CachedSpec is { } spec ? [.. LiveFeeds.For(spec).Select(f => f.Binding.Key)] : [];
+            if (venue.Store.BeginLiveSession(streams, _clock.NowUs()) is not { } start) return string.Empty;
+            var at = DateTime.UnixEpoch.AddTicks(start.LastUs * 10).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
+            return start.Crashed
+                ? $" · прошлый запуск записи оборвался, простой с {at} UTC отмечен"
+                : $" · простой записи с {at} UTC отмечен";
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return " · простой записи не отмечен: " + exception.Message;
         }
     }
 
@@ -692,6 +800,7 @@ public sealed class MarketHost : IAsyncDisposable
 
         if (await _catalogGate.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false))
         {
+            Volatile.Write(ref _shown, null);
             _catalog?.Dispose();
             _catalog = null;
             _catalogGate.Release();
