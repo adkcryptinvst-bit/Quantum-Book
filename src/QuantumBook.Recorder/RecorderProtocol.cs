@@ -166,9 +166,28 @@ public sealed record RecorderSnapshot
 
 /// <summary>
 /// Каталог хранилища для окна: итог последней проверки (<paramref name="Summary"/>, <see langword="null"/> — проверки ещё
-/// не было), что идёт или чем кончилось (<paramref name="Status"/>), что пришлось исправить в самом каталоге.
+/// не было), что идёт или чем кончилось (<paramref name="Status"/>), что пришлось исправить в самом каталоге, бюджет
+/// диска (<paramref name="Budget"/>; у записи старше 4А.7 — <see langword="null"/>).
 /// </summary>
-public sealed record StorageSnapshot(CatalogSummary? Summary, string? Status, bool Running, string? Recovered);
+public sealed record StorageSnapshot(CatalogSummary? Summary, string? Status, bool Running, string? Recovered, BudgetSnapshot? Budget = null);
+
+/// <summary>
+/// Бюджет диска (<see cref="DiskBudget"/>): занято, бюджет, свободно на диске, уровень, превышен ли без возможности
+/// удалить, что уйдёт первым при нехватке места (<paramref name="Next"/>) и последние удаления (<paramref name="Recent"/>).
+/// </summary>
+public sealed record BudgetSnapshot(
+    long UsedBytes,
+    long BudgetBytes,
+    long? FreeBytes,
+    BudgetLevel Level,
+    bool LowDisk,
+    bool Exceeded,
+    IReadOnlyList<BudgetLine> Next,
+    IReadOnlyList<BudgetLine> Recent,
+    string? Error = null);
+
+/// <summary>Файл в строке бюджета: что, сколько, когда удалён и почему не удалён (<paramref name="Error"/>).</summary>
+public sealed record BudgetLine(string What, long Bytes, DateTime? AtUtc = null, string? Error = null);
 
 public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null, string? Rebuild = null);
 

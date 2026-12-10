@@ -90,12 +90,18 @@ public sealed class MarketHost : IAsyncDisposable
     private readonly string _userAgent;
     private readonly SemaphoreSlim _catalogGate = new(1, 1);
     private MarketCatalog? _catalog;
+    private readonly long _budgetBytes;
+    private readonly List<BudgetLine> _removedRecently = []; // только под _catalogGate
+    private BudgetSnapshot? _budget; // только под _catalogGate
     private Task _catalogLoop = Task.CompletedTask;
     private StorageSnapshot _storage = new(null, "каталог хранилища: первая проверка через 2 минуты после запуска записи", false, null);
 
     /// <param name="version">Версия программы для заголовка User-Agent запросов к биржам (например <c>0.4.12</c>).</param>
-    public MarketHost(string dataRoot, string logsDirectory, string version)
+    /// <param name="diskBudgetGb">Бюджет диска из настроек (ГБ); меняется с перезапуском записи.</param>
+    public MarketHost(string dataRoot, string logsDirectory, string version, int diskBudgetGb = 300)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(diskBudgetGb);
+        _budgetBytes = (long)diskBudgetGb << 30;
         _dataRoot = dataRoot;
         _logs = logsDirectory;
         _userAgent = "QuantumBook/" + version;
@@ -203,10 +209,11 @@ public sealed class MarketHost : IAsyncDisposable
                 }
 
                 _catalog ??= MarketCatalog.Open(_dataRoot);
-                return _catalog.Refresh(full, report, cancel);
+                var refresh = _catalog.Refresh(full, report, cancel);
+                return (Refresh: ApplyBudget(_catalog, refresh, report, cancel), Budget: _budget);
             }, cancel).ConfigureAwait(false);
-            Volatile.Write(ref _storage, new StorageSnapshot(result.Summary, StorageText.Result(result), false, _catalog?.Recovered));
-            return result;
+            Volatile.Write(ref _storage, new StorageSnapshot(result.Refresh.Summary, StorageText.Result(result.Refresh), false, _catalog?.Recovered, result.Budget));
+            return result.Refresh;
         }
         catch (OperationCanceledException)
         {
@@ -226,6 +233,87 @@ public sealed class MarketHost : IAsyncDisposable
             _catalogGate.Release();
         }
     }
+
+    /// <summary>
+    /// Бюджет диска после проверки каталога (<see cref="DiskBudget"/>, план 4А.7): с 95 % удаляет самое старое из
+    /// разрешённого до 90 % и проверяет каталог ещё раз. Идёт под тем же замком, что пересборка, поэтому день журнала
+    /// не исчезает посреди пересборки. Сбой бюджета не ломает проверку каталога: он виден строкой в «Диагностике».
+    /// </summary>
+    private CatalogRefresh ApplyBudget(MarketCatalog catalog, CatalogRefresh refresh, IProgress<string> report, CancellationToken cancel)
+    {
+        try
+        {
+            var now = DateTime.UtcNow;
+            var plan = PlanBudget(catalog, refresh, now);
+            if (plan.Remove.Count > 0)
+            {
+                report.Report($"бюджет диска: занято {DiskBudget.Percent(plan.UsedBytes, plan.BudgetBytes)} % — удаляю самое старое ({plan.Remove.Count} файлов, {StorageText.Gigabytes(plan.UsedBytes - plan.UsedAfter)} ГБ)…");
+                var run = DiskBudget.Apply(_dataRoot, _logs, plan, now, cancel);
+                foreach (var item in run.Removed) Remember(new BudgetLine(DiskBudget.Describe(item), item.Bytes, now));
+                foreach (var kept in run.Kept) Remember(new BudgetLine(DiskBudget.Describe(kept.Item), kept.Item.Bytes, now, kept.Error));
+                if (run.Removed.Count > 0)
+                {
+                    refresh = catalog.Refresh(full: false, report, cancel);
+                    plan = PlanBudget(catalog, refresh, DateTime.UtcNow);
+                }
+            }
+
+            _budget = Budget(plan);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            _budget = (_budget ?? new BudgetSnapshot(refresh.Summary.TotalBytes, _budgetBytes, null, DiskBudget.LevelOf(refresh.Summary.TotalBytes, _budgetBytes), false, false, [], []))
+                with { Error = exception.Message, Recent = [.. _removedRecently] };
+        }
+
+        return refresh;
+    }
+
+    /// <summary>
+    /// Решение бюджета по каталогу. Дни журнала, которые ещё ждут пересборки, защищены; не удалось узнать их
+    /// (журнал не читается) — сырой журнал в этот раз не удаляется вовсе.
+    /// </summary>
+    private BudgetPlan PlanBudget(MarketCatalog catalog, CatalogRefresh refresh, DateTime now)
+    {
+        var files = catalog.Files();
+        var today = DateOnly.FromDateTime(now);
+        HashSet<(InstrumentId Instrument, DateOnly Day)>? awaiting = [];
+        try
+        {
+            foreach (var id in files.Where(f => f.Kind == CatalogKind.Journal).Select(f => f.Instrument).Distinct())
+            {
+                foreach (var day in JournalRebuild.Plan(_dataRoot, id, today, now)) awaiting.Add((id, day.Day));
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            awaiting = null;
+        }
+
+        return DiskBudget.Plan(files, refresh.Loose ?? [], refresh.Summary.TotalBytes, _budgetBytes, DiskBudget.FreeBytes(_dataRoot), now, awaiting);
+    }
+
+    private const int RecentShown = 5;
+
+    private void Remember(BudgetLine line)
+    {
+        _removedRecently.Insert(0, line);
+        if (_removedRecently.Count > RecentShown) _removedRecently.RemoveRange(RecentShown, _removedRecently.Count - RecentShown);
+    }
+
+    private BudgetSnapshot Budget(BudgetPlan plan) => new(
+        plan.UsedBytes,
+        plan.BudgetBytes,
+        plan.FreeBytes,
+        plan.Level,
+        plan.LowDisk,
+        plan.Exceeded,
+        [.. plan.Next.Select(item => new BudgetLine(DiskBudget.Describe(item), item.Bytes))],
+        [.. _removedRecently]);
 
     /// <summary>
     /// Через минуту после запуска (живые соединения уже подняты) и дальше раз в час — пересборка прошлых дней, которых

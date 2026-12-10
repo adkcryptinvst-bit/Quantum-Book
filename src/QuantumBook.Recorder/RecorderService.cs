@@ -223,6 +223,43 @@ public static class StorageText
                + (result.Problems.Count > 0 ? $" · ПРОБЛЕМ {result.Problems.Count}: {result.Problems[0]}" + (result.Problems.Count > 1 ? " …" : string.Empty) : " · проблем нет");
     }
 
+    /// <summary>Строки бюджета диска для «Диагностики» (план 4А.7).</summary>
+    public static string Budget(BudgetSnapshot budget)
+    {
+        ArgumentNullException.ThrowIfNull(budget);
+        var percent = DiskBudget.Percent(budget.UsedBytes, budget.BudgetBytes);
+        var lines = new List<string>
+        {
+            $"Бюджет: {Gigabytes(budget.UsedBytes)} из {Gigabytes(budget.BudgetBytes)} ГБ ({percent} %)"
+            + (budget.FreeBytes is { } free ? $" · свободно на диске {Gigabytes(free)} ГБ" : " · свободное место на диске неизвестно"),
+        };
+        if (budget.Exceeded)
+        {
+            lines.Add($"БЮДЖЕТ ПРЕВЫШЕН: по правилам удалить больше нечего (сделки, свечи и последние дни под защитой) — увеличьте бюджет или освободите место");
+        }
+        else if (budget.Level == BudgetLevel.Critical)
+        {
+            lines.Add($"Занято ≥ {DiskBudget.ActPercent} %: удаляется самое старое из разрешённого до {DiskBudget.TargetPercent} %");
+        }
+        else if (budget.Level == BudgetLevel.Warning)
+        {
+            lines.Add($"Занято ≥ {DiskBudget.WarnPercent} %: при {DiskBudget.ActPercent} % начнётся удаление самого старого (временные → сырой журнал → стакан)");
+        }
+
+        if (budget.LowDisk) lines.Add($"МАЛО МЕСТА НА ДИСКЕ: свободно меньше {Gigabytes(DiskBudget.LowDiskBytes)} ГБ — сверх правил бюджета ничего не удаляется");
+        lines.Add(budget.Next.Count > 0
+            ? "Первым при нехватке места уйдёт: " + string.Join(", ", budget.Next.Select(n => $"{n.What} ({Gigabytes(n.Bytes)} ГБ)"))
+            : "При нехватке места удалять пока нечего: всё под защитой правил");
+        if (budget.Recent.Count > 0)
+        {
+            lines.Add("Удалено по бюджету: " + string.Join(", ", budget.Recent.Select(r =>
+                r.What + (r.AtUtc is { } at ? $" {at.ToLocalTime():dd.MM HH:mm}" : string.Empty) + (r.Error is { } error ? $" — НЕ УДАЛЁН: {error}" : string.Empty))));
+        }
+
+        if (budget.Error is { } failure) lines.Add("Бюджет: ошибка — " + failure);
+        return string.Join("\n", lines);
+    }
+
     /// <summary>Итог «Проверить хранилище» для окна задач.</summary>
     public static string Report(CatalogRefresh result, string? recovered)
     {

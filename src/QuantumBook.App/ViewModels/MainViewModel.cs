@@ -6,6 +6,7 @@ using QuantumBook.App.Services;
 using QuantumBook.Core.Profile;
 using QuantumBook.MarketData.Instruments;
 using QuantumBook.Recorder;
+using QuantumBook.Storage.Catalog;
 
 namespace QuantumBook.App.ViewModels;
 
@@ -17,6 +18,9 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     private readonly AppSettings _settings;
     private string _memory = string.Empty;
     private string _disk = string.Empty;
+    private string? _diskTip;
+    private bool _diskWarn;
+    private bool _diskBad;
     private readonly string _version = Format.Version;
     private readonly UpdateService _updates;
     private readonly RecorderLink _recorder;
@@ -83,6 +87,27 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _disk, value);
     }
 
+    /// <summary>Подсказка к строке «Данные»: процент, свободно на диске, удаления по бюджету.</summary>
+    public string? DiskTip
+    {
+        get => _diskTip;
+        private set => SetProperty(ref _diskTip, value);
+    }
+
+    /// <summary>Занято 80–95 % бюджета — строка «Данные» жёлтая.</summary>
+    public bool DiskWarn
+    {
+        get => _diskWarn;
+        private set => SetProperty(ref _diskWarn, value);
+    }
+
+    /// <summary>Занято ≥ 95 %, бюджет превышен или на диске меньше 20 ГБ — строка «Данные» красная.</summary>
+    public bool DiskBad
+    {
+        get => _diskBad;
+        private set => SetProperty(ref _diskBad, value);
+    }
+
     public void Start()
     {
         _timer.Start();
@@ -97,10 +122,18 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         MemoryText = $"Память: {process.WorkingSet64 / 1024 / 1024} МБ";
         // Объём данных — из каталога хранилища процесса записи (TD2: без обхода 300 ГБ каждые 2 с). Пока каталога нет
         // (запись старой версии или первая проверка ещё не прошла), — обход папки, но не чаще раза в минуту.
-        if (_recorder.Latest?.Storage?.Summary is { } summary)
+        if (_recorder.Latest?.Storage is { Summary: { } summary } storage)
         {
-            DiskText = $"Данные: {Format.Gigabytes(summary.TotalBytes)} из {_settings.DiskBudgetGb} ГБ"
+            // Бюджет — тот, с которым работает запись (меняется с её перезапуском).
+            var budget = storage.Budget;
+            var budgetGb = budget is null ? _settings.DiskBudgetGb : budget.BudgetBytes >> 30;
+            DiskText = $"Данные: {Format.Gigabytes(summary.TotalBytes)} из {budgetGb} ГБ"
+                       + (budget is { LowDisk: true, FreeBytes: { } free } ? $" · на диске свободно {Format.Gigabytes(free)} ГБ" : string.Empty)
+                       + (budget is { Exceeded: true } ? " · бюджет превышен" : string.Empty)
                        + (summary.Problems > 0 ? $" · проблем в хранилище: {summary.Problems}" : string.Empty);
+            DiskBad = budget is { Level: BudgetLevel.Critical } or { LowDisk: true };
+            DiskWarn = !DiskBad && budget is { Level: BudgetLevel.Warning };
+            DiskTip = budget is null ? null : StorageText.Budget(budget);
         }
         else if (DateTime.UtcNow - _measuredAt >= TimeSpan.FromMinutes(1))
         {

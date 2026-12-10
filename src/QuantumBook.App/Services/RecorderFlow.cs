@@ -50,7 +50,7 @@ internal sealed class RecorderFlow : IRecorderTrayActions
         var identity = new RecorderIdentity(build.Describe(), build.Run, exe, Environment.ProcessId, started.ToUnixTimeMilliseconds() * 1000);
 
         Directory.CreateDirectory(_paths.LogsDirectory);
-        _market = new MarketHost(_settings.DataPath, _paths.LogsDirectory, build.IsDeveloper ? "dev" : build.Version);
+        _market = new MarketHost(_settings.DataPath, _paths.LogsDirectory, build.IsDeveloper ? "dev" : build.Version, _settings.DiskBudgetGb);
         _market.Start();
         _service = new RecorderService(
             _market,

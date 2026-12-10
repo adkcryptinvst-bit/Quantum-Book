@@ -20,6 +20,12 @@
     <Style Selector="TextBlock.sell">
       <Setter Property="Foreground" Value="{StaticResource QbSell}" />
     </Style>
+    <Style Selector="TextBlock.diskWarn">
+      <Setter Property="Foreground" Value="{StaticResource QbWarn}" />
+    </Style>
+    <Style Selector="TextBlock.diskBad">
+      <Setter Property="Foreground" Value="{StaticResource QbBadText}" />
+    </Style>
     <Style Selector="TextBlock.tape">
       <Setter Property="FontFamily" Value="Consolas, Cascadia Mono, monospace" />
       <Setter Property="FontSize" Value="12" />
@@ -34,7 +40,8 @@
                 ToolTip.Tip="Новая сборка уже скачана в C:\Quantum Book\app\versions. Перезапуск займёт несколько секунд; пропуск записи будет виден в журнале качества."
                 Command="{Binding RestartCommand}" />
         <TextBlock Grid.Column="2" Classes="muted" Margin="16,0" VerticalAlignment="Center" Text="{Binding DataPath}" TextTrimming="CharacterEllipsis" />
-        <TextBlock Grid.Column="3" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding DiskText}" />
+        <TextBlock Grid.Column="3" Classes="muted" Classes.diskWarn="{Binding DiskWarn}" Classes.diskBad="{Binding DiskBad}"
+                   Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding DiskText}" ToolTip.Tip="{Binding DiskTip}" />
         <TextBlock Grid.Column="4" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding MemoryText}" />
         <TextBlock Grid.Column="5" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding AutoLockText}" />
         <Button Grid.Column="6" Classes="link" Margin="0,0,16,0" Content="Диагностика · Ctrl+Shift+D" Command="{Binding DiagnosticsCommand}" />
