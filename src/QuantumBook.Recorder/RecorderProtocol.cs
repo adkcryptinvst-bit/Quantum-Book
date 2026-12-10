@@ -157,7 +157,7 @@ public sealed record RecorderSnapshot
     public required IReadOnlyList<VenueSnapshot> Venues { get; init; }
 }
 
-public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null);
+public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null, string? Rebuild = null);
 
 public sealed record SessionSnapshot(
     string SpecSource,

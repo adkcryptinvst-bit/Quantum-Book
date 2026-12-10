@@ -21,6 +21,7 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
 {
     private VenueSession? _session;
     private string? _startup = "загрузка спецификации инструмента…";
+    private string? _rebuild;
 
     public InstrumentId Id { get; } = id;
     public RawJournalWriter Journal { get; } = journal;
@@ -39,6 +40,13 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
     {
         get => Volatile.Read(ref _startup);
         set => Volatile.Write(ref _startup, value);
+    }
+
+    /// <summary>Пересборка прошлых дней из журнала: что идёт или чем кончилась (<see langword="null"/> — нечего).</summary>
+    public string? Rebuild
+    {
+        get => Volatile.Read(ref _rebuild);
+        set => Volatile.Write(ref _rebuild, value);
     }
 
     public string Name => Id.Venue switch
@@ -98,7 +106,76 @@ public sealed class MarketHost : IAsyncDisposable
         foreach (var venue in Venues)
         {
             _starting.Add(Task.Run(() => StartVenueAsync(venue)));
+            _starting.Add(Task.Run(() => RebuildAsync(venue)));
         }
+    }
+
+    /// <summary>
+    /// Через минуту после запуска (живые соединения уже подняты) и дальше раз в час — пересборка прошлых дней, которых
+    /// нет в хранилище, из сырого журнала (<see cref="JournalRebuild"/>). Идёт в фоне; запись не прерывает. Так и день,
+    /// отложенный из-за свежих файлов, и день перехода, ставший вчерашним, пересоберутся без перезапуска.
+    /// </summary>
+    private async Task RebuildAsync(MarketVenue venue)
+    {
+        var wait = TimeSpan.FromMinutes(1);
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(wait, _stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            await RebuildOnceAsync(venue).ConfigureAwait(false);
+            wait = TimeSpan.FromHours(1);
+        }
+    }
+
+    private async Task RebuildOnceAsync(MarketVenue venue)
+    {
+        try
+        {
+            var now = DateTime.UtcNow;
+            var plan = JournalRebuild.Plan(_dataRoot, venue.Id, DateOnly.FromDateTime(now), now);
+            if (plan.Count == 0)
+            {
+                JournalRebuild.CleanTemp(_dataRoot, venue.Id);
+                return;
+            }
+
+            var spec = venue.Session?.Spec ?? InstrumentLoader.ReadCache(_dataRoot, venue.Id);
+            if (spec is null)
+            {
+                venue.Rebuild = "пересборка из журнала отложена: нет спецификации инструмента";
+                return;
+            }
+
+            var days = string.Join(", ", plan.Select(p => p.Day.ToString("dd.MM", CultureInfo.InvariantCulture) + (p.BeforeRecvUs is null ? string.Empty : " (часть)")));
+            venue.Rebuild = $"пересборка из журнала: {days}…";
+            var result = await Task.Run(() => JournalRebuild.RebuildAsync(_dataRoot, spec, plan, venue.Store, new InlineProgress(m => venue.Rebuild = m), _stop.Token)).ConfigureAwait(false);
+            venue.Rebuild = (result.Problems.Count > 0 ? "пересборка из журнала: " : "пересобрано из журнала: ")
+                            + $"{days}, записей журнала {result.Records.ToString("N0", CultureInfo.GetCultureInfo("ru-RU"))}, сессий {result.Sessions}"
+                            + (result.Problems.Count > 0 ? " · ПРОБЛЕМЫ: " + string.Join("; ", result.Problems) : string.Empty)
+                            + (result.Notes.Count > 0 ? " · " + string.Join("; ", result.Notes) : string.Empty)
+                            + (File.Exists(RebuildMarks.PathOf(_dataRoot, venue.Id) + ".bad") ? " · отметки пересборки были испорчены и отложены (rebuild.json.bad), план построен по файлам дней" : string.Empty);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // Любой сбой пересборки — видимая строка в «Диагностике», а не упавшая задача: остановка записи
+            // дожидается всех задач и должна дописать журнал и хранилище.
+            venue.Rebuild = "пересборка из журнала не удалась: " + exception.Message;
+        }
+    }
+
+    private sealed class InlineProgress(Action<string> report) : IProgress<string>
+    {
+        public void Report(string value) => report(value);
     }
 
     private async Task StartVenueAsync(MarketVenue venue)
