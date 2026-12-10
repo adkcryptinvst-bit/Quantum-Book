@@ -353,7 +353,8 @@ public static class RawJournalRetention
             if (day >= oldestKept || day == writing) continue;
             try
             {
-                // Файл открыт кем-то ещё — открыть его так не выйдет, и отметка не пишется зря при каждом повторе.
+                // Файл открыт кем-то ещё или только для чтения — отметка не пишется зря при каждом повторе.
+                if (File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly)) continue;
                 using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete);
                 var relative = Path.GetRelativePath(dataRoot, path).Replace('\\', '/');
                 RemovalHistory.Append(dataRoot, id, new RemovedFile(utcNow ?? DateTime.UtcNow, relative, CatalogCategory.Journal, day, probe.Length, null, RemovalHistory.Age));

@@ -197,10 +197,18 @@ public sealed class DiskBudgetTests : IDisposable
     public void Временный_файл_только_программы(string path, bool owned) => Assert.Equal(owned, DiskBudget.IsOwnedTemp(path));
 
     [Fact]
-    public void Корень_диска_узнаётся()
+    public void Корень_диска_узнаётся_и_файлы_в_нём_внутри_папки_данных()
     {
-        Assert.True(DiskBudget.IsDriveRoot(Path.GetPathRoot(Path.GetTempPath())!));
+        var drive = Path.GetPathRoot(Path.GetTempPath())!;
+        Assert.True(DiskBudget.IsDriveRoot(drive));
         Assert.False(DiskBudget.IsDriveRoot(_root));
+
+        var journal = Path.GetFullPath(Path.Combine(drive, "raw", "binance", "linear_perp", "BTCUSDT", "2026-11-20.qraw"));
+        Assert.True(DiskBudget.IsInside(drive, journal));
+        Assert.True(DiskBudget.IsInside(_root, Path.Combine(_root, "raw", "x.qraw")));
+        Assert.False(DiskBudget.IsInside(_root, _root));
+        Assert.False(DiskBudget.IsInside(_root, _root + "-other" + Path.DirectorySeparatorChar + "x.qraw"));
+        Assert.False(DiskBudget.IsInside(Path.Combine(_root, "data"), Path.Combine(_root, "x.qraw")));
     }
 
     [Fact]
@@ -387,18 +395,47 @@ public sealed class DiskBudgetTests : IDisposable
     {
         var diff = File(CatalogKind.Book, 40, 100, variant: "diff");
         var snap = File(CatalogKind.Book, 40, 100, variant: "snap");
-        var older = File(CatalogKind.Book, 41, 100, variant: "diff");
+        var olderDiff = File(CatalogKind.Book, 41, 100, variant: "diff");
+        var olderSnap = File(CatalogKind.Book, 41, 50, variant: "snap");
         Put(diff.Path, 100, Now.AddDays(-5));
         Put(snap.Path, 100, Now.AddMinutes(-1)); // этот файл только что менялся
-        Put(older.Path, 100, Now.AddDays(-5));
-        var plan = new BudgetPlan(96 * Gb, Budget, null, BudgetLevel.Critical, false, [Item(older), Item(diff), Item(snap)], []);
+        Put(olderDiff.Path, 100, Now.AddDays(-5));
+        Put(olderSnap.Path, 50, Now.AddDays(-5));
+        var plan = new BudgetPlan(96 * Gb, Budget, null, BudgetLevel.Critical, false, [Item(olderDiff), Item(olderSnap), Item(diff), Item(snap)], []);
 
         var run = DiskBudget.Apply(_root, Path.Combine(_root, "logs"), plan, Now, TestContext.Current.CancellationToken);
 
-        Assert.Equal([older.Path], run.Removed.Select(r => r.Path));
+        Assert.Equal([olderDiff.Path, olderSnap.Path], run.Removed.Select(r => r.Path));
         Assert.Equal([diff.Path, snap.Path], run.Kept.Select(k => k.Item.Path));
         Assert.True(System.IO.File.Exists(Path.Combine(_root, diff.Path)));
-        Assert.Equal([older.Path], RemovalHistory.Read(_root, Btc).Files.Select(f => f.Path));
+        Assert.Equal([olderDiff.Path, olderSnap.Path], RemovalHistory.Read(_root, Btc).Files.Select(f => f.Path)); // отметки дня — одной записью
+    }
+
+    [Fact]
+    public void Файл_только_для_чтения_остаётся_без_отметки()
+    {
+        var journal = File(CatalogKind.Journal, 20, 10);
+        var path = Put(journal.Path, 10, Now.AddDays(-5));
+        System.IO.File.SetAttributes(path, FileAttributes.ReadOnly);
+        try
+        {
+            var plan = new BudgetPlan(96 * Gb, Budget, null, BudgetLevel.Critical, false, [Item(journal)], []);
+
+            var run = DiskBudget.Apply(_root, Path.Combine(_root, "logs"), plan, Now, TestContext.Current.CancellationToken);
+
+            Assert.Empty(run.Removed);
+            Assert.Equal("файл только для чтения", Assert.Single(run.Kept).Error);
+            Assert.True(System.IO.File.Exists(path));
+            Assert.False(System.IO.File.Exists(RemovalHistory.PathOf(_root, Btc)));
+
+            // Срок журнала тоже не трогает такой файл и не пишет отметку.
+            Assert.Equal(0, RawJournalRetention.DeleteOlderThan(_root, Btc, Today, keepDays: 2, utcNow: Now));
+            Assert.False(System.IO.File.Exists(RemovalHistory.PathOf(_root, Btc)));
+        }
+        finally
+        {
+            System.IO.File.SetAttributes(path, FileAttributes.Normal);
+        }
     }
 
     [Fact]
@@ -411,6 +448,11 @@ public sealed class DiskBudgetTests : IDisposable
         foreach (var path in new[] { trades, events, specs, "other/x.tmp", "history/a/x.tmp" }) Put(path, 10, old);
         var journal = File(CatalogKind.Journal, 20, 10);
         Put(journal.Path, 10, old);
+        var recent = File(CatalogKind.Journal, 2, 10);
+        Put(recent.Path, 10, old);
+        var recentBook = File(CatalogKind.Book, 29, 10);
+        Put(recentBook.Path, 10, old);
+        Put("tmp/new.part", 10, Now.AddHours(-2));
         BudgetItem[] items =
         [
             new(trades, CatalogCategory.Journal, Btc, Today.AddDays(-40), 10, null), // путь сделок под видом журнала
@@ -420,6 +462,9 @@ public sealed class DiskBudgetTests : IDisposable
             new("other/x.tmp", CatalogCategory.Temp, null, null, 10, null),
             new("history/a/x.tmp", CatalogCategory.Temp, null, null, 10, null),
             Item(journal) with { Day = Today.AddDays(-21) }, // день не совпадает с путём
+            Item(recent), // последние 3 дня журнала
+            Item(recentBook), // последние 30 дней стакана
+            new("tmp/new.part", CatalogCategory.Temp, null, null, 10, null), // моложе суток
         ];
         var plan = new BudgetPlan(96 * Gb, Budget, null, BudgetLevel.Critical, false, items, []);
 
@@ -427,7 +472,8 @@ public sealed class DiskBudgetTests : IDisposable
 
         Assert.Empty(run.Removed);
         Assert.Equal(items.Length, run.Kept.Count);
-        Assert.All(new[] { trades, events, specs, "other/x.tmp", "history/a/x.tmp", journal.Path }, p => Assert.True(System.IO.File.Exists(Path.Combine(_root, p)), p));
+        Assert.All(new[] { trades, events, specs, "other/x.tmp", "history/a/x.tmp", journal.Path, recent.Path, recentBook.Path, "tmp/new.part" }, p => Assert.True(System.IO.File.Exists(Path.Combine(_root, p)), p));
+        Assert.Equal(["день под защитой", "день под защитой", "временный файл моложе суток"], run.Kept.TakeLast(3).Select(k => k.Error));
         Assert.False(System.IO.File.Exists(RemovalHistory.PathOf(_root, Btc)));
     }
 

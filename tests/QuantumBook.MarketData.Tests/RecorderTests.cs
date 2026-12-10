@@ -262,6 +262,24 @@ public sealed class RecorderTests
     }
 
     [Fact]
+    public void Удаление_по_датам_только_когда_часы_ПК_сходятся_с_биржей()
+    {
+        var now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+        var nowUs = (now - DateTime.UnixEpoch).Ticks / 10;
+
+        Assert.Null(MarketHost.ClockProblem(now, nowUs, [12.5, null]));
+        Assert.Equal("нет замера часов биржи (нет связи)", MarketHost.ClockProblem(now, nowUs, [null, null]));
+        Assert.Equal("нет замера часов биржи (нет связи)", MarketHost.ClockProblem(now, nowUs, []));
+
+        // Часы ПК ушли вперёд после запуска записи: часы записи и смещение биржи этого не видят, а разница видна.
+        Assert.Equal("часы ПК расходятся с биржей на 2 ч", MarketHost.ClockProblem(now.AddHours(2), nowUs, [0.0]));
+
+        // Часы ПК были неверны уже при запуске записи: видно по смещению биржи.
+        Assert.Equal("часы ПК расходятся с биржей на 40 ч", MarketHost.ClockProblem(now, nowUs, [-40 * 3_600_000.0]));
+        Assert.Null(MarketHost.ClockProblem(now, nowUs, [-59 * 60_000.0]));
+    }
+
+    [Fact]
     public void Строки_бюджета_диска()
     {
         var budget = new BudgetSnapshot(96L << 30, 100L << 30, 15L << 30, BudgetLevel.Critical, true, false,

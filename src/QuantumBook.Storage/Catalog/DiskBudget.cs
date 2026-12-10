@@ -113,6 +113,18 @@ public static class DiskBudget
         }
     }
 
+    /// <summary>
+    /// Путь <paramref name="full"/> лежит внутри папки <paramref name="root"/> (оба полные). Корень диска (<c>D:\</c>) уже
+    /// кончается разделителем — второй не добавляется.
+    /// </summary>
+    public static bool IsInside(string root, string full)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        ArgumentNullException.ThrowIfNull(full);
+        var prefix = System.IO.Path.EndsInDirectorySeparator(root) ? root : root + System.IO.Path.DirectorySeparatorChar;
+        return full.Length > prefix.Length && full.StartsWith(prefix, StringComparison.Ordinal);
+    }
+
     /// <summary>Папка данных — корень диска: временные файлы там не только наши, их бюджет не трогает.</summary>
     public static bool IsDriveRoot(string dataRoot)
     {
@@ -247,18 +259,17 @@ public static class DiskBudget
                 var refused = Open(root, driveRoot, group, utcNow, open);
                 if (refused is null)
                 {
-                    foreach (var (item, _, probe) in open)
+                    // Отметки группы (день стакана — один инструмент) — одной записью: либо все, либо ни одной.
+                    try
                     {
-                        if (item.Instrument is not { } id) continue;
-                        try
+                        foreach (var marks in open.Where(o => o.Item.Instrument is not null).GroupBy(o => o.Item.Instrument!.Value))
                         {
-                            RemovalHistory.Append(root, id, new RemovedFile(utcNow, item.Path, item.Category, item.Day, probe.Length, item.Sha256, RemovalHistory.Budget));
+                            RemovalHistory.Append(root, marks.Key, [.. marks.Select(o => new RemovedFile(utcNow, o.Item.Path, o.Item.Category, o.Item.Day, o.Probe.Length, o.Item.Sha256, RemovalHistory.Budget))]);
                         }
-                        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                        {
-                            refused = "не записана отметка удаления: " + e.Message;
-                            break;
-                        }
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        refused = "не записана отметка удаления: " + e.Message;
                     }
                 }
 
@@ -323,11 +334,14 @@ public static class DiskBudget
     {
         foreach (var item in group)
         {
-            if (Refuse(item, driveRoot) is { } reason) return reason;
+            if (Refuse(item, driveRoot, DateOnly.FromDateTime(utcNow)) is { } reason) return reason;
             var full = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, item.Path.Replace('/', System.IO.Path.DirectorySeparatorChar)));
-            if (!full.StartsWith(root + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal)) return "путь вне папки данных";
-            if (!File.Exists(full)) continue; // уже удалён (повтор после сбоя, срок журнала)
-            if (File.GetLastWriteTimeUtc(full) > utcNow - MarketCatalog.CloseAfter) return "файл менялся последние 10 минут";
+            if (!IsInside(root, full)) return "путь вне папки данных";
+            var info = new FileInfo(full);
+            if (!info.Exists) continue; // уже удалён (повтор после сбоя, срок журнала)
+            if (info.LastWriteTimeUtc > utcNow - MarketCatalog.CloseAfter) return "файл менялся последние 10 минут";
+            if (item.Category == CatalogCategory.Temp && utcNow - info.LastWriteTimeUtc < TempMinAge) return "временный файл моложе суток";
+            if (info.Attributes.HasFlag(FileAttributes.ReadOnly)) return "файл только для чтения";
             try
             {
                 open.Add((item, full, new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Delete)));
@@ -346,7 +360,7 @@ public static class DiskBudget
     }
 
     /// <summary>Вторая проверка пути: план — открытый тип, удаляется только то, что разрешают правила, что бы в нём ни было.</summary>
-    private static string? Refuse(BudgetItem item, bool driveRoot)
+    private static string? Refuse(BudgetItem item, bool driveRoot, DateOnly today)
     {
         if (item.Category == CatalogCategory.Temp)
         {
@@ -361,9 +375,13 @@ public static class DiskBudget
             _ => (CatalogKind?)null,
         };
         if (expected is null) return "такие файлы бюджет не удаляет";
-        return MarketCatalog.TryClassify(item.Path, out var kind, out var instrument, out var day) && kind == expected && instrument == item.Instrument && day == item.Day
-            ? null
-            : "путь не совпадает с видом файла";
+        if (!MarketCatalog.TryClassify(item.Path, out var kind, out var instrument, out var day) || kind != expected || instrument != item.Instrument || day != item.Day)
+        {
+            return "путь не совпадает с видом файла";
+        }
+
+        var last = today.AddDays(-(kind == CatalogKind.Journal ? JournalKeepDays : BookKeepDays));
+        return day <= last ? null : "день под защитой";
     }
 
     /// <summary>Журнал удалений для человека. Не записался (нет папки, диск занят) — удаление не останавливается: отметка уже в данных.</summary>

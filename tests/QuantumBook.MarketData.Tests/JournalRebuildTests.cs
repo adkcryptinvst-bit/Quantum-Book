@@ -195,13 +195,33 @@ public sealed class JournalRebuildTests : IDisposable
         Assert.Equal([Day], JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1))); // перенесён
         Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day)); // сегодняшний — никогда
 
-        // Без отметок: файлы дня начаты с начала журнала — годится; файл дня не читается — нет.
+        // Без отметок: файлы дня начаты с начала журнала — годится; файл дня не читается — нет (решение по дню
+        // запоминается по размерам и времени файлов и пересматривается, когда они меняются).
         File.Delete(RebuildMarks.PathOf(_root, Spec.Id));
-        Assert.Equal([Day], JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+        var cache = new Dictionary<(InstrumentId, DateOnly), (string Key, bool Settled)>();
+        Assert.Equal([Day], JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1), cache));
+        Assert.True(Assert.Single(cache).Value.Settled);
+        Assert.Equal([Day], JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1), cache));
         var trades = SegmentFormat.FilePath(_root, Spec.Id, Day, SegmentKind.Trades, "agg");
         var bytes = File.ReadAllBytes(trades);
         bytes[0] ^= 0xFF;
         File.WriteAllBytes(trades, bytes);
+        File.SetLastWriteTimeUtc(trades, DateTime.UtcNow.AddMinutes(1));
+        Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1), cache));
+        Assert.False(Assert.Single(cache).Value.Settled);
+    }
+
+    [Fact]
+    public async Task Испорченные_отметки_запрещают_удаление_журнала()
+    {
+        await WriteJournal(Session(Specs.Day + 3_600_000_000, 1000, 100));
+        await RecordLive(Session(Specs.Day + 3_600_000_000, 1000, 100));
+        Assert.Equal([Day], JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+
+        // Прерванный перенос без отметки не отличить от полного: пока лежит rebuild.json.bad, журнал не удаляется.
+        File.WriteAllText(RebuildMarks.PathOf(_root, Spec.Id), "{ испорчено");
+        Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+        Assert.True(File.Exists(RebuildMarks.PathOf(_root, Spec.Id) + ".bad"));
         Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
     }
 

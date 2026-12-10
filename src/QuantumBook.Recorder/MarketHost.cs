@@ -93,6 +93,7 @@ public sealed class MarketHost : IAsyncDisposable
     private readonly long _budgetBytes;
     private readonly List<BudgetLine> _removedRecently = []; // только под _catalogGate
     private BudgetSnapshot? _budget; // только под _catalogGate
+    private readonly Dictionary<(InstrumentId, DateOnly), (string Key, bool Settled)> _settled = []; // только под _catalogGate
     private Task _catalogLoop = Task.CompletedTask;
     private StorageSnapshot _storage = new(null, "каталог хранилища: первая проверка через 2 минуты после запуска записи", false, null);
 
@@ -249,9 +250,9 @@ public sealed class MarketHost : IAsyncDisposable
         {
             var now = DateTime.UtcNow;
             (plan, note) = PlanBudget(catalog, refresh, now);
-            if (plan.Remove.Count > 0 && ClockSkew() is { } skew)
+            if (plan.Remove.Count > 0 && ClockProblem(now, _clock.NowUs(), Venues.Select(v => v.Session?.Status.ClockOffsetMs)) is { } clock)
             {
-                note = $"удаление отложено: часы ПК расходятся с биржей на {skew}";
+                note = Join(note, "удаление отложено: " + clock);
             }
             else if (plan.Remove.Count > 0)
             {
@@ -278,6 +279,9 @@ public sealed class MarketHost : IAsyncDisposable
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
             {
+                // Занятое — уже после удаления; что уйдёт следующим, станет видно при следующей проверке.
+                var used = refresh.Summary.TotalBytes;
+                plan = new BudgetPlan(used, _budgetBytes, DiskBudget.FreeBytes(_dataRoot), DiskBudget.LevelOf(used, _budgetBytes), false, [], []);
                 note = "ошибка: " + exception.Message;
             }
         }
@@ -286,12 +290,25 @@ public sealed class MarketHost : IAsyncDisposable
         return refresh;
     }
 
-    /// <summary>Часы ПК расходятся с биржей больше чем на час: «сегодня» по ним ненадёжно, удалять по датам нельзя.</summary>
-    private string? ClockSkew()
+    private static string? Join(string? first, string second) => first is null ? second : first + "; " + second;
+
+    /// <summary>Допустимое расхождение часов ПК с биржей для удаления по датам.</summary>
+    internal static readonly TimeSpan ClockTolerance = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// Можно ли верить «сегодня» по часам ПК (<paramref name="utcNow"/>), чтобы удалять по датам. Время биржи = часы
+    /// записи (<paramref name="recvNowUs"/>: часы ПК при запуске записи + секундомер) + смещение биржи из замеров
+    /// (<paramref name="offsetsMs"/>, плюс — часы ПК отстают). Часы ПК могли сдвинуться и до запуска записи (видно по
+    /// смещению), и после (видно по разнице с часами записи). Нет ни одного замера — нельзя. <see langword="null"/> — можно.
+    /// </summary>
+    internal static string? ClockProblem(DateTime utcNow, long recvNowUs, IEnumerable<double?> offsetsMs)
     {
-        var worst = Venues.Select(v => v.Session?.Status.ClockOffsetMs).Where(o => o is not null).Select(o => Math.Abs(o!.Value)).DefaultIfEmpty(0).Max();
-        return worst > TimeSpan.FromHours(1).TotalMilliseconds
-            ? (worst / 3_600_000).ToString("0.#", CultureInfo.GetCultureInfo("ru-RU")) + " ч"
+        var wallUs = (utcNow - DateTime.UnixEpoch).Ticks / 10;
+        var skews = offsetsMs.Where(o => o is not null).Select(o => Math.Abs(wallUs - (recvNowUs + (long)(o!.Value * 1000)))).ToList();
+        if (skews.Count == 0) return "нет замера часов биржи (нет связи)";
+        var worst = skews.Max();
+        return worst > ClockTolerance.Ticks / 10
+            ? "часы ПК расходятся с биржей на " + (worst / 3_600_000_000d).ToString("0.#", CultureInfo.GetCultureInfo("ru-RU")) + " ч"
             : null;
     }
 
@@ -310,7 +327,13 @@ public sealed class MarketHost : IAsyncDisposable
         {
             foreach (var id in files.Where(f => f.Kind == CatalogKind.Journal).Select(f => f.Instrument).Distinct())
             {
-                foreach (var day in JournalRebuild.Settled(_dataRoot, id, today)) done.Add((id, day));
+                if (File.Exists(RebuildMarks.PathOf(_dataRoot, id) + ".bad"))
+                {
+                    note = Join(note, $"сырой журнал {id.Venue} {id.Symbol} не удаляется: отметки пересборки были испорчены (rebuild.json.bad); если пересборка прошла без проблем, этот файл можно удалить");
+                    continue;
+                }
+
+                foreach (var day in JournalRebuild.Settled(_dataRoot, id, today, _settled)) done.Add((id, day));
             }
         }
         catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
@@ -386,6 +409,7 @@ public sealed class MarketHost : IAsyncDisposable
             }
 
             var days = string.Join(", ", plan.Select(p => p.Day.ToString("dd.MM", CultureInfo.InvariantCulture) + (p.BeforeRecvUs is null ? string.Empty : " (часть)")));
+            var previous = venue.Rebuild;
             venue.Rebuild = $"пересборка из журнала: {days} (ждёт проверки каталога)…";
             RebuildResult result;
             await _catalogGate.WaitAsync(_stop.Token).ConfigureAwait(false);
@@ -396,7 +420,8 @@ public sealed class MarketHost : IAsyncDisposable
                 plan = JournalRebuild.Plan(_dataRoot, venue.Id, DateOnly.FromDateTime(now), now);
                 if (plan.Count == 0)
                 {
-                    venue.Rebuild = null;
+                    venue.Rebuild = previous;
+                    JournalRebuild.CleanTemp(_dataRoot, venue.Id);
                     return;
                 }
 

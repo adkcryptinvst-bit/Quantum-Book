@@ -39,7 +39,15 @@ public static class RemovalHistory
     public static void Append(string dataRoot, InstrumentId id, RemovedFile entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        var line = Serialize(entry);
+        Append(dataRoot, id, [entry]);
+    }
+
+    /// <summary>Дописывает строки одной записью и сбрасывает их на диск (отметки дня стакана — все сразу).</summary>
+    public static void Append(string dataRoot, InstrumentId id, IReadOnlyList<RemovedFile> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        if (entries.Count == 0) return;
+        var line = string.Join("\n", entries.Select(Serialize));
         var path = PathOf(dataRoot, id);
         lock (Sync)
         {
