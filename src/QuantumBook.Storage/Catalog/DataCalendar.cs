@@ -273,9 +273,12 @@ public static class DataCalendar
 
         // Дыры файла ещё не посчитаны (каталог прошлой версии, первая проверка не дошла до файла): «полным» быть не может,
         // а время с данными — не «наша запись без пропусков», а «не проверено». Сделки, сверенные с архивом по тому же
-        // размеру файла, проверены сверкой: их время — запись.
+        // размеру файла и без расхождений (есть каждая сделка архива), проверены сверкой: их время — запись.
         var holesUnknown = recorded is { HolesKnown: false };
-        var reconciled = stream == DataKind.Trades && mark is not null && (recorded is null || mark.RecordedBytes == recorded.Bytes);
+        var reconciled = stream == DataKind.Trades
+                         && mark is { Problem: null, Mismatched: 0, FinerPrice: 0, Rejected: 0, ArchiveTrades: > 0 }
+                         && mark.Matched + mark.FilledBefore + mark.Filled >= mark.ArchiveTrades
+                         && (recorded is null || mark.RecordedBytes == recorded.Bytes);
 
         // Время без данных: края дня, дыры, отметки качества потока, непроверенное каталогом время.
         var missing = new List<DaySpan>();

@@ -368,7 +368,24 @@ public sealed class MarketHost : IAsyncDisposable
         if (remove.Count == plan.Remove.Count) return (plan, null);
         var held = plan.Remove.Count - remove.Count;
         return (plan with { Remove = remove },
-            $"новый бюджет из окна «Данные»: удаляется только показанное в окне; ещё файлов {held} ({StorageText.Gigabytes(plan.Remove.Except(remove).Sum(r => r.Bytes))} ГБ) не показаны — по обычным правилам удалятся, только если занято снова будет ≥ {DiskBudget.ActPercent} %");
+            $"новый бюджет из окна «Данные»: удаляется только показанное в окне; ещё файлов {held} ({StorageText.Gigabytes(plan.Remove.Except(remove).Sum(r => r.Bytes))} ГБ) не показаны");
+    }
+
+    /// <summary>
+    /// После проверки, применившей подтверждённый бюджет: бюджету больше ничего не нужно (<paramref name="after"/> —
+    /// решение по каталогу после удаления) — подтверждение снимается, дальше обычные правила. Нужно ещё — подтверждение
+    /// остаётся (иначе следующая проверка удалила бы непоказанное): из-за бюджета по-прежнему удаляется только
+    /// показанное, а непоказанное ждёт, пока ADK не посмотрит его в окне («Применить» ещё раз).
+    /// </summary>
+    internal static (bool Consume, string? Held) Settle(BudgetGuard guard, BudgetPlan after)
+    {
+        ArgumentNullException.ThrowIfNull(guard);
+        ArgumentNullException.ThrowIfNull(after);
+        if (after.Remove.Count == 0) return (true, null);
+        var unshown = after.Remove.Where(r => !guard.Paths.Contains(r.Path)).ToList();
+        return (false, unshown.Count == 0
+            ? null // остались только показанные (файл был занят) — удалятся следующей проверкой
+            : $"новый бюджет из окна «Данные»: удалено только показанное, а по правилам бюджета нужно удалить ещё файлов {unshown.Count} ({StorageText.Gigabytes(unshown.Sum(r => r.Bytes))} ГБ), которых окно не показывало — нажмите «Применить» в окне «Данные» ещё раз, чтобы посмотреть и подтвердить; до этого из-за бюджета удаляется только показанное");
     }
 
     /// <summary>
@@ -529,7 +546,7 @@ public sealed class MarketHost : IAsyncDisposable
         BudgetRun? run = null;
         BudgetPlan plan;
         string? note = null;
-        string? heldNote = null;
+        BudgetGuard? applying = null; // подтверждение нового бюджета, которое эта проверка применила
         try
         {
             var now = DateTime.UtcNow;
@@ -538,25 +555,22 @@ public sealed class MarketHost : IAsyncDisposable
             // подтверждения здесь не встретится (а старый бюджет с новым подтверждением не удалит ничего).
             var guard = Volatile.Read(ref _guard);
             var (allowed, held) = Guarded(plan, guard);
-            heldNote = held;
-            if (held is not null) note = Join(note, held);
-            if (allowed.Remove.Count > 0 && ClockProblem(now, _clock.NowUs(), Venues.Select(v => v.Session?.Status.ClockOffsetMs)) is { } clock)
+            var mismatch = guard is not null && guard.BudgetBytes != plan.BudgetBytes;
+            if (mismatch && held is not null) note = Join(note, held);
+            var clock = plan.Remove.Count > 0 ? ClockProblem(now, _clock.NowUs(), Venues.Select(v => v.Session?.Status.ClockOffsetMs)) : null;
+            if (clock is not null)
             {
                 note = Join(note, "удаление отложено: " + clock); // подтверждение нового бюджета ждёт вместе с удалением
             }
-            else
+            else if (allowed.Remove.Count > 0)
             {
-                if (allowed.Remove.Count > 0)
-                {
-                    report.Report($"бюджет диска: занято {DiskBudget.Percent(allowed.UsedBytes, allowed.BudgetBytes)} % — удаляю самое старое ({allowed.Remove.Count} файлов, {StorageText.Gigabytes(allowed.UsedBytes - allowed.UsedAfter)} ГБ)…");
-                    run = DiskBudget.Apply(_dataRoot, _logs, allowed, now, cancel);
-                    foreach (var item in run.Removed) Remember(new BudgetLine(DiskBudget.Describe(item), item.Bytes, now));
-                    foreach (var kept in run.Kept) Remember(new BudgetLine(DiskBudget.Describe(kept.Item), kept.Item.Bytes, now, kept.Error));
-                }
-
-                // Эта проверка применила подтверждённый бюджет: дальше — обычные правила (с 95 %).
-                if (guard is not null && guard.BudgetBytes == plan.BudgetBytes) ConsumeGuard(guard);
+                report.Report($"бюджет диска: занято {DiskBudget.Percent(allowed.UsedBytes, allowed.BudgetBytes)} % — удаляю самое старое ({allowed.Remove.Count} файлов, {StorageText.Gigabytes(allowed.UsedBytes - allowed.UsedAfter)} ГБ)…");
+                run = DiskBudget.Apply(_dataRoot, _logs, allowed, now, cancel);
+                foreach (var item in run.Removed) Remember(new BudgetLine(DiskBudget.Describe(item), item.Bytes, now));
+                foreach (var kept in run.Kept) Remember(new BudgetLine(DiskBudget.Describe(kept.Item), kept.Item.Bytes, now, kept.Error));
             }
+
+            if (guard is not null && !mismatch && clock is null && run is not { Cancelled: true }) applying = guard;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
         {
@@ -567,13 +581,13 @@ public sealed class MarketHost : IAsyncDisposable
         }
 
         cancel.ThrowIfCancellationRequested();
+        var settled = true; // знаем, что бюджет попросит после этой проверки
         if (run is { Removed.Count: > 0 })
         {
             refresh = catalog.Refresh(full: false, report, cancel); // сбой — как у обычной проверки: каталог откроется заново
             try
             {
                 (plan, note) = PlanBudget(catalog, refresh, DateTime.UtcNow);
-                if (heldNote is not null) note = Join(note, heldNote);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
             {
@@ -582,7 +596,15 @@ public sealed class MarketHost : IAsyncDisposable
                 var budgetBytes = Volatile.Read(ref _budgetBytes);
                 plan = new BudgetPlan(used, budgetBytes, DiskBudget.FreeBytes(_dataRoot), DiskBudget.LevelOf(used, budgetBytes), false, [], []);
                 note = "ошибка: " + exception.Message;
+                settled = false;
             }
+        }
+
+        if (applying is not null && settled)
+        {
+            var (consume, held) = Settle(applying, plan);
+            if (consume) ConsumeGuard(applying);
+            if (held is not null) note = Join(note, held);
         }
 
         _budget = Budget(plan, note);

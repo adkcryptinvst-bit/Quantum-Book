@@ -205,6 +205,11 @@ public sealed class DataWindowViewTests : IDisposable
         var verified = DataCalendar.Evaluate(Facts([trades], [mark]), DataKind.Trades, "agg", Day, Now, Now);
         Assert.Equal(DayState.Full, verified.Cell.State);
         Assert.Equal([StripKind.Recorded], DataWindowText.Strip(verified, Now, Now).Select(p => p.Kind));
+
+        // Сверка с расхождениями не проверила время: при непосчитанных дырах оно — «не проверено».
+        var mismatched = DataCalendar.Evaluate(Facts([trades], [mark with { Mismatched = 1 }]), DataKind.Trades, "agg", Day, Now, Now);
+        Assert.Equal(DayState.Problem, mismatched.Cell.State);
+        Assert.Equal([StripKind.Unknown], DataWindowText.Strip(mismatched, Now, Now).Select(p => p.Kind));
     }
 
     [Fact]
@@ -372,6 +377,19 @@ public sealed class DataWindowViewTests : IDisposable
         var other = MarketHost.Guarded(plan, guard with { BudgetBytes = 50 * Gb, SetUtc = Now.AddDays(-3) });
         Assert.Empty(other.Plan.Remove);
         Assert.Contains("бюджет только что изменён", other.Held, StringComparison.Ordinal);
+
+        // После проверки, применившей бюджет: бюджету больше ничего не нужно — подтверждение снимается, дальше обычные правила.
+        var after = plan with { UsedBytes = 89 * Gb, Level = BudgetLevel.Warning, Remove = [] };
+        Assert.Equal((true, null), MarketHost.Settle(guard, after));
+
+        // Нужно ещё, и это показанное (файл был занят) — подтверждение остаётся, следующая проверка удалит показанное.
+        Assert.Equal((false, null), MarketHost.Settle(guard, plan with { Remove = [journal] }));
+
+        // Нужно ещё непоказанное — подтверждение остаётся: следующая проверка не удалит его, пока ADK не посмотрит в окне.
+        var (consume, note) = MarketHost.Settle(guard, plan with { Remove = [journal, depth] });
+        Assert.False(consume);
+        Assert.Contains("нужно удалить ещё файлов 1 (1,0 ГБ), которых окно не показывало — нажмите «Применить»", note, StringComparison.Ordinal);
+        Assert.Equal([journal], MarketHost.Guarded(plan with { Remove = [journal, depth] }, guard).Plan.Remove);
     }
 
     [Fact]

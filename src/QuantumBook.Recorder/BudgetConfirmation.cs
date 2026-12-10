@@ -24,8 +24,9 @@ internal static class BudgetConfirmation
 
     /// <summary>
     /// Подтверждение с диска. Нет файла — <see langword="null"/>. Файл испорчен — откладывается как <c>.bad</c>, а
-    /// подтверждённым считается «ничего» для <paramref name="currentBudgetBytes"/>: одна проверка ничего не удалит из-за
-    /// бюджета (что было подтверждено, неизвестно).
+    /// подтверждённым считается «ничего» для <paramref name="currentBudgetBytes"/> (что было подтверждено, неизвестно):
+    /// из-за бюджета не удалится ничего непоказанного, пока ADK не посмотрит в окне. Не прочитан (занят) — так же, но
+    /// файл остаётся.
     /// </summary>
     public static BudgetGuard? Read(string dataRoot, long currentBudgetBytes, DateTime utcNow)
     {
@@ -41,7 +42,12 @@ internal static class BudgetConfirmation
                 paths,
                 DateTime.Parse(root.GetProperty("set_utc").GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal));
         }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or ArgumentNullException or IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Файл занят (антивирус) — не испорчен: остаётся на месте до следующего запуска, а пока подтверждено «ничего».
+            return new BudgetGuard(currentBudgetBytes, new HashSet<string>(StringComparer.Ordinal), utcNow);
+        }
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or ArgumentNullException)
         {
             try
             {
