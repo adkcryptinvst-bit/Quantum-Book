@@ -119,6 +119,7 @@
         <TextBlock Classes="muted" VerticalAlignment="Center"
                    Text="что записано за каждый день, где пропуски и почему, диск и загрузки архивов · F5 — обновить" />
       </StackPanel>
+      <SelectableTextBlock Classes="warn" IsVisible="{Binding HasJob}" Text="{Binding Job}" TextWrapping="Wrap" />
       <Border Classes="warning" IsVisible="{Binding HasRecorderLine}">
         <Grid ColumnDefinitions="*,Auto">
           <SelectableTextBlock VerticalAlignment="Center" Text="{Binding RecorderLine}" TextWrapping="Wrap" />
@@ -303,7 +304,6 @@
                 <Border Classes="swatch" Background="#1C3354" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="нет данных" />
                 <Border Classes="swatch" Background="#0B1729" BorderBrush="#1C3354" BorderThickness="1" /><TextBlock Classes="faint" Text="ещё не видно (сегодня)" />
               </StackPanel>
-              <SelectableTextBlock Classes="warn" IsVisible="{Binding HasJob}" Text="{Binding Job}" TextWrapping="Wrap" />
               <ItemsControl ItemsSource="{Binding Streams}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:DayStreamViewModel">

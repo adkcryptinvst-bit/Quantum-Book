@@ -25,7 +25,7 @@ internal static class DataBrushes
 
 /// <summary>
 /// Полоса суток 00–24 потока: запись — голубая, дозаполнено из архива — фиолетовая, пропуск — жёлтый (поверх записи;
-/// самый короткий виден хотя бы в 2 пикселя), нет данных — тёмно-синяя, ещё не видно каталогу (сегодня) — фон.
+/// самые короткие пропуск и дозаполнение видны хотя бы в 2 пикселя), нет данных — тёмно-синяя, ещё не видно каталогу (сегодня) — фон.
 /// Тонкие тёмные линии — каждые 6 часов.
 /// </summary>
 public sealed class DayStrip : Control
@@ -51,7 +51,7 @@ public sealed class DayStrip : Control
         {
             var x = part.From * width;
             var w = (part.To - part.From) * width;
-            if (part.Kind == StripKind.Missing) w = Math.Max(w, 2);
+            if (part.Kind is StripKind.Missing or StripKind.Filled) w = Math.Max(w, 2); // короткий пропуск или дозаполнение видны
             if (w <= 0) continue;
             var brush = part.Kind switch
             {

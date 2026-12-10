@@ -111,6 +111,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
     private string? _logsDirectory;
     private string? _recorderNote;
     private DateTime? _calendarFailedAt;
+    private bool _ownJob; // задачу записи запустило это окно: её итог виден и после конца
 
     public DataViewModel(RecorderLink link, UpdateService updates, int budgetGb, Func<int, string?> saveBudget)
     {
@@ -339,7 +340,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _hasReport, value);
     }
 
-    /// <summary>Задача записи (сверка дня заново и другие): ход и итог.</summary>
+    /// <summary>Задача записи: ход любой; итог — задачи, запущенной из этого окна (сверка дня заново, бюджет).</summary>
     public string Job
     {
         get => _job;
@@ -395,8 +396,8 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         RefreshBudget(snapshot.Storage);
         RefreshQueue(snapshot);
 
-        // Задача записи (сверка дня заново): ход, итог; закончилась — календарь и день заново.
-        Job = snapshot.Job ?? string.Empty;
+        // Задача записи (сверка дня заново, бюджет): ход — любой, итог — только своей; закончилась — календарь и день заново.
+        Job = snapshot.JobRunning || _ownJob ? snapshot.Job ?? string.Empty : string.Empty;
         if (_jobRunning != snapshot.JobRunning)
         {
             _jobRunning = snapshot.JobRunning;
@@ -554,6 +555,8 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
 
     private void Show(CalendarView calendar)
     {
+        UpdateMonthTitle(); // «идёт» над сегодняшним столбцом — и после полуночи UTC
+        NextMonthCommand.NotifyCanExecuteChanged();
         var today = Today;
         var rows = new List<CalendarRowViewModel>();
         string? group = null;
@@ -634,6 +637,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
     {
         if (_selected is not { } selected) return;
         var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.CheckCompleteness, Day = selected.Day.ToString("yyyy-MM-dd", Inv) });
+        _ownJob = response.Ok;
         Job = response.Ok ? response.Message ?? "Сверка запущена" : "Сверка не запущена: " + response.Error;
     }
 
@@ -762,6 +766,7 @@ internal sealed class DataViewModel : ObservableObject, IDisposable
         }
 
         // Запись взяла бюджет сразу; настройка — чтобы он остался и после перезапуска записи.
+        _ownJob = response.Message is { } started && !started.Contains("применится", StringComparison.Ordinal); // проверка каталога с новым бюджетом
         var problem = _saveBudget(gb);
         BudgetInput = gb.ToString(Inv);
         BudgetMessage = done

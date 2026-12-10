@@ -248,11 +248,11 @@ public static class DataWindowText
         if (preview.RemoveFiles == 0) return null;
         var gb = preview.BudgetBytes >> 30;
         var text = new StringBuilder();
-        text.Append(CultureInfo.InvariantCulture, $"С бюджетом {gb} ГБ занято будет {DiskBudget.Percent(preview.UsedBytes, preview.BudgetBytes)} % (≥ {DiskBudget.ActPercent} %): ");
-        text.Append(CultureInfo.InvariantCulture, $"запись удалит самое старое из разрешённого, пока не станет ≤ {DiskBudget.TargetPercent} % — файлов {N(preview.RemoveFiles)}, {Size(preview.RemoveBytes)}.");
+        text.Append(CultureInfo.InvariantCulture, $"С бюджетом {gb}\u00A0ГБ занято будет {DiskBudget.Percent(preview.UsedBytes, preview.BudgetBytes)}\u00A0% (≥\u00A0{DiskBudget.ActPercent}\u00A0%): ");
+        text.Append(CultureInfo.InvariantCulture, $"запись удалит самое старое из разрешённого, пока не станет ≤\u00A0{DiskBudget.TargetPercent}\u00A0% — файлов {N(preview.RemoveFiles)}, {Size(preview.RemoveBytes)}.");
         if (preview.Exceeded)
         {
-            text.Append(CultureInfo.InvariantCulture, $" Даже после этого бюджет останется превышен: до {DiskBudget.TargetPercent} % по правилам не освободить, строка «Данные» станет красной.");
+            text.Append(CultureInfo.InvariantCulture, $" Даже после этого бюджет останется превышен: до {DiskBudget.TargetPercent}\u00A0% по правилам не освободить, строка «Данные» станет красной.");
         }
 
         text.Append(" Сделки, события, спецификации, каталог и история свечей не удаляются никогда.");
