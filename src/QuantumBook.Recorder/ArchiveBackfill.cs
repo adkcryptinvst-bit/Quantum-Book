@@ -791,6 +791,19 @@ public sealed class ArchiveBackfill : IDisposable
                + (mark.Mismatched > 0 ? $", расходятся с архивом {Completeness.N(mark.Mismatched)}" : string.Empty);
     }
 
+    /// <summary>Сколько последних сверенных дней показывает очередь загрузок окна «Данные».</summary>
+    public const int RecentShown = 5;
+
+    /// <summary>
+    /// Последние сверки дней инструмента (по времени сверки, свежие первыми) с итогом — для очереди загрузок окна
+    /// «Данные». Сверка с проблемой — тоже: она объясняет «×» в календаре.
+    /// </summary>
+    public IReadOnlyList<ArchiveWaitingDay> Recent(InstrumentId id)
+        => [.. CompletenessLog.Latest(_dataRoot, id).Values
+            .OrderByDescending(m => m.AtUtc)
+            .Take(RecentShown)
+            .Select(m => new ArchiveWaitingDay(m.Day, $"{Describe(m)} · сверено {Local(m.AtUtc)}"))];
+
     /// <summary>Строка инструмента для «Диагностики» после прохода.</summary>
     public string Status(BackfillPass pass)
     {

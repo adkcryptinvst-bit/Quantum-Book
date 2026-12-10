@@ -111,6 +111,7 @@ public sealed class MarketHost : IAsyncDisposable
     private long _budgetBytes; // меняет окно «Данные» (SetBudget); читается через Volatile
     private readonly List<BudgetLine> _removedRecently = []; // только под _catalogGate
     private BudgetSnapshot? _budget; // только под _catalogGate
+    private BudgetInputs? _budgetInputs; // что знала последняя проверка бюджета: для «что удалится» окна (Volatile)
     private readonly Dictionary<(InstrumentId, DateOnly), (string Key, bool Settled)> _settled = []; // только под _catalogGate
     private Task _catalogLoop = Task.CompletedTask;
     private readonly ArchiveBackfill _backfill;
@@ -221,7 +222,7 @@ public sealed class MarketHost : IAsyncDisposable
         {
             var pass = await _backfill.RunAsync(spec, only, force, report, _stop.Token).ConfigureAwait(false);
             venue.Completeness = _backfill.Status(pass);
-            venue.Queue = QueueAfter(venue.Queue, pass, only, DateTime.UtcNow);
+            venue.Queue = QueueAfter(venue.Queue, pass, only, DateTime.UtcNow) with { Checked = _backfill.Recent(pass.Instrument) };
             return pass;
         }
         catch (OperationCanceledException)
@@ -527,7 +528,50 @@ public sealed class MarketHost : IAsyncDisposable
         }
 
         var loose = DiskBudget.IsDriveRoot(_dataRoot) ? [] : refresh.Loose ?? [];
+        Volatile.Write(ref _budgetInputs, new BudgetInputs(files, loose, refresh.Summary.TotalBytes, done, note, now));
         return (DiskBudget.Plan(files, loose, refresh.Summary.TotalBytes, Volatile.Read(ref _budgetBytes), DiskBudget.FreeBytes(_dataRoot), now, done), note);
+    }
+
+    /// <summary>Файлы каталога, временные файлы, занятое и дни журнала, которые можно удалить, — на время проверки.</summary>
+    internal sealed record BudgetInputs(
+        IReadOnlyList<CatalogFile> Files,
+        IReadOnlyList<CatalogLoose> Loose,
+        long UsedBytes,
+        IReadOnlySet<(InstrumentId Instrument, DateOnly Day)>? JournalDone,
+        string? Note,
+        DateTime AtUtc);
+
+    /// <summary>
+    /// Что удалится с бюджетом <paramref name="gb"/> ГБ (окно «Данные» спрашивает подтверждение до <see cref="SetBudget"/>):
+    /// то же решение <see cref="DiskBudget.Plan"/>, что примет следующая проверка, по файлам последней проверки каталога.
+    /// Ничего не меняет. Проверки бюджета ещё не было — <see langword="null"/>.
+    /// </summary>
+    public BudgetPreview? PreviewBudget(int gb)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(gb);
+        if (Volatile.Read(ref _budgetInputs) is not { } inputs) return null;
+        var now = DateTime.UtcNow;
+        return Preview(inputs, (long)gb << 30, DiskBudget.FreeBytes(_dataRoot), now, ClockProblem(now, _clock.NowUs(), Venues.Select(v => v.Session?.Status.ClockOffsetMs)));
+    }
+
+    /// <summary>Решение бюджета для окна: что удалится, сколько, не останется ли превышен, почему отложится.</summary>
+    internal static BudgetPreview Preview(BudgetInputs inputs, long budgetBytes, long? freeBytes, DateTime utcNow, string? clockProblem)
+    {
+        var plan = DiskBudget.Plan(inputs.Files, inputs.Loose, inputs.UsedBytes, budgetBytes, freeBytes, utcNow, inputs.JournalDone);
+        var note = inputs.Note;
+        if (plan.Remove.Count > 0 && clockProblem is not null) note = Join(note, "удаление будет отложено: " + clockProblem);
+        return new BudgetPreview(
+            plan.UsedBytes,
+            plan.BudgetBytes,
+            plan.FreeBytes,
+            plan.Level,
+            plan.LowDisk,
+            plan.Exceeded,
+            [.. plan.Remove.Take(BudgetPreview.MaxLines).Select(item => new BudgetLine(DiskBudget.Describe(item), item.Bytes))],
+            plan.Remove.Count,
+            plan.UsedBytes - plan.UsedAfter,
+            inputs.AtUtc,
+            note);
     }
 
     private const int RecentShown = 5;

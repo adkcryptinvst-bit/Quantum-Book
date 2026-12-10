@@ -15,7 +15,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly DispatcherTimer _tapeTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
-    private readonly AppSettings _settings;
+    private readonly Func<AppSettings> _settings;
     private string _memory = string.Empty;
     private string _disk = string.Empty;
     private string? _diskTip;
@@ -27,7 +27,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     private string _update = string.Empty;
     private DateTime _measuredAt = DateTime.MinValue;
 
-    public MainViewModel(OwnerProfile profile, AppSettings settings, RecorderLink recorder, UpdateService updates, Action lockNow, Action changePassword, Action openDiagnostics, Action restart)
+    public MainViewModel(OwnerProfile profile, Func<AppSettings> settings, RecorderLink recorder, UpdateService updates, Action lockNow, Action changePassword, Action openDiagnostics, Action openData, Action restart)
     {
         _settings = settings;
         _updates = updates;
@@ -35,6 +35,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         RestartCommand = new RelayCommand(restart);
         Tapes = [.. MarketHost.Instruments.Select(id => new TapeViewModel(recorder, id.ToString(), $"{VenueName(id.Venue)} · {id.Symbol} perp"))];
         DiagnosticsCommand = new RelayCommand(openDiagnostics);
+        DataCommand = new RelayCommand(openData);
         _tapeTimer.Tick += (_, _) =>
         {
             foreach (var tape in Tapes) tape.Refresh();
@@ -55,11 +56,14 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
 
     public string ProfileName { get; }
     public string VersionText => "Quantum Book " + _version;
-    public string DataPath => _settings.DataPath;
+    public string DataPath => _settings().DataPath;
     public string AutoLockText { get; }
     public RelayCommand LockCommand { get; }
     public RelayCommand ChangePasswordCommand { get; }
     public RelayCommand DiagnosticsCommand { get; }
+
+    /// <summary>Окно «Данные» (щелчок по строке «Данные» или Ctrl+Shift+B).</summary>
+    public RelayCommand DataCommand { get; }
     public RelayCommand RestartCommand { get; }
 
     /// <summary>«Новая версия 0.4.61 готова — перезапустить» или пусто.</summary>
@@ -108,6 +112,8 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _diskBad, value);
     }
 
+    private const string OpenDataHint = "Щелчок или Ctrl+Shift+B — окно «Данные»: календарь дней, пропуски, бюджет диска, загрузки архивов";
+
     public void Start()
     {
         _timer.Start();
@@ -126,22 +132,22 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         {
             // Бюджет — тот, с которым работает запись (меняется с её перезапуском).
             var budget = storage.Budget;
-            var budgetGb = budget is null ? _settings.DiskBudgetGb : budget.BudgetBytes >> 30;
+            var budgetGb = budget is null ? _settings().DiskBudgetGb : budget.BudgetBytes >> 30;
             DiskText = $"Данные: {Format.Gigabytes(summary.TotalBytes)} из {budgetGb} ГБ"
                        + (budget is { LowDisk: true, FreeBytes: { } free } ? $" · на диске свободно {Format.Gigabytes(free)} ГБ" : string.Empty)
                        + (budget is { Exceeded: true } ? " · бюджет превышен" : string.Empty)
                        + (summary.Problems > 0 ? $" · проблем в хранилище: {summary.Problems}" : string.Empty);
             DiskBad = budget is { Level: BudgetLevel.Critical } or { LowDisk: true };
             DiskWarn = !DiskBad && budget is { Level: BudgetLevel.Warning };
-            DiskTip = budget is null ? null : StorageText.Budget(budget);
+            DiskTip = (budget is null ? string.Empty : StorageText.Budget(budget) + "\n") + OpenDataHint;
         }
         else if (DateTime.UtcNow - _measuredAt >= TimeSpan.FromMinutes(1))
         {
             _measuredAt = DateTime.UtcNow;
-            var disk = await DiskUsage.MeasureAsync(_settings.DataPath);
-            DiskText = $"Данные: {Format.Gigabytes(disk.UsedBytes)} из {_settings.DiskBudgetGb} ГБ";
+            var disk = await DiskUsage.MeasureAsync(_settings().DataPath);
+            DiskText = $"Данные: {Format.Gigabytes(disk.UsedBytes)} из {_settings().DiskBudgetGb} ГБ";
             DiskWarn = DiskBad = false; // бюджет считает запись; пока её каталога нет — без цвета
-            DiskTip = null;
+            DiskTip = OpenDataHint;
         }
     }
 

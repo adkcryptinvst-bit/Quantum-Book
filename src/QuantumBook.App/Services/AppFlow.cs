@@ -34,6 +34,7 @@ internal sealed class AppFlow
     private readonly UpdateService _updates;
     private readonly RecorderLink _recorder;
     private DiagnosticsWindow? _diagnostics;
+    private DataWindow? _data;
     private AutoLockTimer? _autoLock;
     private DispatcherTimer? _autoLockCheck;
     private bool _locked;
@@ -201,7 +202,7 @@ internal sealed class AppFlow
             return;
         }
 
-        var mainModel = new MainViewModel(_auth.Profile, _settings, _recorder, _updates, () => Lock("manual"), ChangePassword, OpenDiagnostics, RestartToNewVersion);
+        var mainModel = new MainViewModel(_auth.Profile, () => _settings, _recorder, _updates, () => Lock("manual"), ChangePassword, OpenDiagnostics, OpenData, RestartToNewVersion);
         var main = new MainWindow { DataContext = mainModel };
         _main = main;
         main.Closed += (_, _) =>
@@ -250,6 +251,53 @@ internal sealed class AppFlow
         _diagnostics = window;
         model.Start();
         window.Show(_main);
+    }
+
+    /// <summary>Окно «Данные» (план 4А.9): одно на программу; закрывается с блокировкой, как «Диагностика».</summary>
+    private void OpenData()
+    {
+        if (_main is null || _locked)
+        {
+            return;
+        }
+
+        if (_data is not null)
+        {
+            _data.Activate();
+            return;
+        }
+
+        var budgetGb = _recorder.Latest?.Storage?.Budget is { } budget ? (int)(budget.BudgetBytes >> 30) : _settings.DiskBudgetGb;
+        var model = new DataViewModel(_recorder, _updates, budgetGb, SaveBudget);
+        var window = new DataWindow { DataContext = model };
+        window.Closed += (_, _) =>
+        {
+            model.Dispose();
+            _data = null;
+        };
+        HookActivity(window);
+        _data = window;
+        model.Start();
+        window.Show(_main);
+    }
+
+    /// <summary>
+    /// Бюджет диска из окна «Данные» — в настройки: запись берёт его сразу (TD32), а при следующем запуске читает отсюда.
+    /// <see langword="null"/> — сохранено, иначе почему нет.
+    /// </summary>
+    private string? SaveBudget(int gb)
+    {
+        try
+        {
+            var next = _settings with { DiskBudgetGb = gb };
+            _settingsStore.Save(next);
+            _settings = next;
+            return null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return exception.Message;
+        }
     }
 
     /// <summary>

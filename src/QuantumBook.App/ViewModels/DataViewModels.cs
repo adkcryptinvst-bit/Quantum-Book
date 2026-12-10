@@ -1,0 +1,783 @@
+using System.Diagnostics;
+using System.Globalization;
+using Avalonia.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using QuantumBook.App.Services;
+using QuantumBook.Core.Profile;
+using QuantumBook.Recorder;
+using QuantumBook.Storage.Catalog;
+
+namespace QuantumBook.App.ViewModels;
+
+/// <summary>Заголовок столбца календаря: число месяца; у сегодняшнего дня — «идёт».</summary>
+internal sealed record DayHeader(string Number, string Caption, bool IsToday);
+
+/// <summary>Клетка календаря: знак и пометки, цвет по состоянию, подсказка, щелчок — день подробно.</summary>
+internal sealed class CalendarCellViewModel : ObservableObject
+{
+    private bool _selected;
+
+    public CalendarCellViewModel(string instrument, CalendarCell cell, string tip, bool future, Action<string, DateOnly> open)
+    {
+        Instrument = instrument;
+        Day = cell.Day;
+        Symbol = DataWindowText.Symbol(cell.State);
+        Marks = DataWindowText.Marks(cell);
+        Tip = tip;
+        IsFull = cell.State == DayState.Full;
+        IsPartial = cell.State == DayState.Partial;
+        IsProblem = cell.State == DayState.Problem;
+        IsRemoved = cell.State == DayState.Removed;
+        IsLive = cell.Live;
+        IsFuture = future;
+        OpenCommand = new RelayCommand(() => open(instrument, cell.Day), () => !future);
+    }
+
+    public string Instrument { get; }
+    public DateOnly Day { get; }
+    public string Symbol { get; }
+    public string Marks { get; }
+    public string Tip { get; }
+    public bool IsFull { get; }
+    public bool IsPartial { get; }
+    public bool IsProblem { get; }
+    public bool IsRemoved { get; }
+    public bool IsLive { get; }
+    public bool IsFuture { get; }
+    public RelayCommand OpenCommand { get; }
+
+    public bool IsSelected
+    {
+        get => _selected;
+        set => SetProperty(ref _selected, value);
+    }
+}
+
+/// <summary>Строка календаря: поток инструмента; у первой строки инструмента — его название над ней.</summary>
+internal sealed record CalendarRowViewModel(string Group, string Title, IReadOnlyList<CalendarCellViewModel> Cells)
+{
+    public bool HasGroup => Group.Length > 0;
+}
+
+/// <summary>Поток дня: состояние, полоса суток, отрезки, файлы, итог сверки.</summary>
+internal sealed record DayStreamViewModel(
+    string Title,
+    string State,
+    string Text,
+    bool IsFull,
+    bool IsPartial,
+    bool IsProblem,
+    bool IsRemoved,
+    IReadOnlyList<StripPart> Strip,
+    IReadOnlyList<string> Spans,
+    IReadOnlyList<string> Files,
+    IReadOnlyList<string> Reconciliation)
+{
+    public bool HasSpans => Spans.Count > 0;
+    public bool HasFiles => Files.Count > 0;
+    public bool HasReconciliation => Reconciliation.Count > 0;
+}
+
+/// <summary>Очередь загрузок архивов одной биржи.</summary>
+internal sealed record QueueViewModel(string Title, string Running, string Pass, string Stopped, IReadOnlyList<string> Waiting, IReadOnlyList<string> Checked)
+{
+    public bool HasStopped => Stopped.Length > 0;
+    public bool HasWaiting => Waiting.Count > 0;
+}
+
+/// <summary>
+/// Окно «Данные» (план 4А.9, утверждён ADK 2026-12-10): диск и бюджет, календарь месяца по потокам, день подробно,
+/// очередь загрузок архивов. Всё — от процесса записи (ADR-0014): снимок раз в секунду, календарь и день — запросами,
+/// заново после каждой проверки каталога. Окно само файлы рынка и <c>market.db</c> не открывает.
+/// </summary>
+internal sealed class DataViewModel : ObservableObject, IDisposable
+{
+    private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+    private readonly RecorderLink _link;
+    private readonly UpdateService _updates;
+    private readonly Func<int, string?> _saveBudget;
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private DateOnly _month;
+    private DateTime? _catalogChecked;
+    private bool _calendarLoading;
+    private bool _calendarAgain;
+    private bool _jobWasRunning;
+    private (string Instrument, DateOnly Day)? _selected;
+    private long _dayVersion;
+    private int? _pendingBudget;
+    private string? _reportPath;
+    private string? _logsDirectory;
+    private string? _recorderNote;
+    private DateTime? _calendarFailedAt;
+
+    public DataViewModel(RecorderLink link, UpdateService updates, int budgetGb, Func<int, string?> saveBudget)
+    {
+        _link = link;
+        _updates = updates;
+        _saveBudget = saveBudget;
+        _month = Today;
+        _budgetInput = budgetGb.ToString(Inv);
+        _timer.Tick += (_, _) => Refresh();
+        PreviousMonthCommand = new AsyncRelayCommand(() => MoveAsync(-1));
+        NextMonthCommand = new AsyncRelayCommand(() => MoveAsync(1), () => DataWindowText.Month(_month).From < DataWindowText.Month(Today).From);
+        ReloadCommand = new AsyncRelayCommand(ReloadAsync);
+        ApplyBudgetCommand = new AsyncRelayCommand(ApplyBudgetAsync, () => !_budgetBusy);
+        ConfirmBudgetCommand = new AsyncRelayCommand(ConfirmBudgetAsync, () => !_budgetBusy);
+        CancelBudgetCommand = new RelayCommand(CancelBudget);
+        OpenReportCommand = new RelayCommand(OpenReport);
+        RecheckDayCommand = new AsyncRelayCommand(RecheckDayAsync, CanRecheck);
+        UpdateRecorderCommand = new AsyncRelayCommand(UpdateRecorderAsync);
+        UpdateMonthTitle();
+    }
+
+    private static DateOnly Today => DateOnly.FromDateTime(DateTime.UtcNow);
+
+    // ---------- Запись ----------
+
+    private string _recorderLine = string.Empty;
+    private bool _recorderOk;
+    private bool _recorderOld;
+
+    /// <summary>Пусто — всё хорошо; иначе почему окно не может показать данные (запись не отвечает, старая версия).</summary>
+    public string RecorderLine
+    {
+        get => _recorderLine;
+        private set
+        {
+            if (SetProperty(ref _recorderLine, value)) OnPropertyChanged(nameof(HasRecorderLine));
+        }
+    }
+
+    public bool HasRecorderLine => RecorderLine.Length > 0;
+
+    /// <summary>Запись старше окна (или не знает команд окна «Данные»): «Обновить запись» перезапустит её на версии окна.</summary>
+    public bool RecorderOld
+    {
+        get => _recorderOld;
+        private set => SetProperty(ref _recorderOld, value);
+    }
+
+    public AsyncRelayCommand UpdateRecorderCommand { get; }
+
+    // ---------- Диск и бюджет ----------
+
+    private string _usedLine = "Бюджет диска: жду проверки каталога…";
+    private double _fraction;
+    private BudgetLevel _level;
+    private string _categories = string.Empty;
+    private IReadOnlyList<string> _warnings = [];
+    private IReadOnlyList<string> _next = [];
+    private IReadOnlyList<string> _removed = [];
+    private string _budgetInput;
+    private string _budgetMessage = string.Empty;
+    private bool _budgetBusy;
+    private bool _confirmVisible;
+    private string _confirmText = string.Empty;
+    private IReadOnlyList<string> _confirmLines = [];
+
+    public string UsedLine
+    {
+        get => _usedLine;
+        private set => SetProperty(ref _usedLine, value);
+    }
+
+    public double UsedFraction
+    {
+        get => _fraction;
+        private set => SetProperty(ref _fraction, value);
+    }
+
+    public BudgetLevel Level
+    {
+        get => _level;
+        private set => SetProperty(ref _level, value);
+    }
+
+    /// <summary>Объём по видам: сделки, стакан, события, сырой журнал, история свечей, прочее.</summary>
+    public string Categories
+    {
+        get => _categories;
+        private set => SetProperty(ref _categories, value);
+    }
+
+    public IReadOnlyList<string> Warnings
+    {
+        get => _warnings;
+        private set
+        {
+            if (SetProperty(ref _warnings, value)) OnPropertyChanged(nameof(HasWarnings));
+        }
+    }
+
+    public bool HasWarnings => Warnings.Count > 0;
+
+    /// <summary>Что удалится первым, если место кончится.</summary>
+    public IReadOnlyList<string> Next
+    {
+        get => _next;
+        private set => SetProperty(ref _next, value);
+    }
+
+    /// <summary>Последние удаления из <c>removed.jsonl</c> (видны и после перезапуска записи, TD33).</summary>
+    public IReadOnlyList<string> Removed
+    {
+        get => _removed;
+        private set => SetProperty(ref _removed, value);
+    }
+
+    public string BudgetInput
+    {
+        get => _budgetInput;
+        set
+        {
+            if (SetProperty(ref _budgetInput, value) && ConfirmVisible) CancelBudget(); // подтверждали другое число
+        }
+    }
+
+    public string BudgetMessage
+    {
+        get => _budgetMessage;
+        private set
+        {
+            if (SetProperty(ref _budgetMessage, value)) OnPropertyChanged(nameof(HasBudgetMessage));
+        }
+    }
+
+    public bool HasBudgetMessage => BudgetMessage.Length > 0;
+
+    public bool ConfirmVisible
+    {
+        get => _confirmVisible;
+        private set => SetProperty(ref _confirmVisible, value);
+    }
+
+    public string ConfirmText
+    {
+        get => _confirmText;
+        private set => SetProperty(ref _confirmText, value);
+    }
+
+    public IReadOnlyList<string> ConfirmLines
+    {
+        get => _confirmLines;
+        private set => SetProperty(ref _confirmLines, value);
+    }
+
+    public AsyncRelayCommand ApplyBudgetCommand { get; }
+    public AsyncRelayCommand ConfirmBudgetCommand { get; }
+    public RelayCommand CancelBudgetCommand { get; }
+
+    // ---------- Календарь ----------
+
+    private string _monthTitle = string.Empty;
+    private IReadOnlyList<DayHeader> _headers = [];
+    private IReadOnlyList<CalendarRowViewModel> _rows = [];
+    private string _calendarStatus = "Загружаю календарь…";
+
+    public string MonthTitle
+    {
+        get => _monthTitle;
+        private set => SetProperty(ref _monthTitle, value);
+    }
+
+    public IReadOnlyList<DayHeader> Headers
+    {
+        get => _headers;
+        private set => SetProperty(ref _headers, value);
+    }
+
+    public IReadOnlyList<CalendarRowViewModel> Rows
+    {
+        get => _rows;
+        private set => SetProperty(ref _rows, value);
+    }
+
+    public string CalendarStatus
+    {
+        get => _calendarStatus;
+        private set => SetProperty(ref _calendarStatus, value);
+    }
+
+    public AsyncRelayCommand PreviousMonthCommand { get; }
+    public AsyncRelayCommand NextMonthCommand { get; }
+    public AsyncRelayCommand ReloadCommand { get; }
+
+    // ---------- День ----------
+
+    private string _dayTitle = "День: щёлкните клетку календаря";
+    private string _dayStatus = string.Empty;
+    private IReadOnlyList<DayStreamViewModel> _streams = [];
+    private bool _hasReport;
+    private string _job = string.Empty;
+    private bool _jobRunning;
+
+    public string DayTitle
+    {
+        get => _dayTitle;
+        private set => SetProperty(ref _dayTitle, value);
+    }
+
+    public string DayStatus
+    {
+        get => _dayStatus;
+        private set => SetProperty(ref _dayStatus, value);
+    }
+
+    public IReadOnlyList<DayStreamViewModel> Streams
+    {
+        get => _streams;
+        private set => SetProperty(ref _streams, value);
+    }
+
+    public bool HasDay => _selected is not null;
+
+    public bool HasReport
+    {
+        get => _hasReport;
+        private set => SetProperty(ref _hasReport, value);
+    }
+
+    /// <summary>Задача записи (сверка дня заново и другие): ход и итог.</summary>
+    public string Job
+    {
+        get => _job;
+        private set
+        {
+            if (SetProperty(ref _job, value)) OnPropertyChanged(nameof(HasJob));
+        }
+    }
+
+    public bool HasJob => Job.Length > 0;
+
+    public RelayCommand OpenReportCommand { get; }
+    public AsyncRelayCommand RecheckDayCommand { get; }
+
+    // ---------- Очередь загрузок ----------
+
+    private IReadOnlyList<QueueViewModel> _queue = [];
+
+    public IReadOnlyList<QueueViewModel> Queue
+    {
+        get => _queue;
+        private set => SetProperty(ref _queue, value);
+    }
+
+    // ---------- Работа ----------
+
+    public void Start()
+    {
+        Refresh();
+        _timer.Start();
+        if (_catalogChecked is null) _ = LoadCalendarAsync(); // иначе календарь уже запросил Refresh
+    }
+
+    public void Dispose() => _timer.Stop();
+
+    private void Refresh()
+    {
+        var snapshot = _link.Latest;
+        _recorderOk = _link.Connected && snapshot is not null;
+        var current = _updates.Current;
+        var outdated = snapshot is not null && !current.IsDeveloper && snapshot.Run > 0 && snapshot.Run < current.Run;
+        RecorderOld = (_recorderOld && _recorderOk) || outdated || (_recorderOk && snapshot!.Storage is null);
+        if (_recorderOk && !RecorderOld) _recorderNote = null;
+        var line = !_recorderOk
+            ? "Запись не отвечает" + (_link.Error is { } error ? ": " + error : string.Empty) + (snapshot is null ? string.Empty : " — ниже данные последнего ответа")
+            : RecorderOld
+                ? $"Запись старой версии ({snapshot!.Version}): окну «Данные» нужна запись той же версии — «Обновить запись» (перерыв 10–20 с, виден в журнале качества)"
+                : string.Empty;
+        RecorderLine = string.Join("\n", new[] { line, _recorderNote }.Where(t => !string.IsNullOrEmpty(t)));
+        if (snapshot is null) return;
+        _logsDirectory = snapshot.LogsDirectory;
+
+        RefreshBudget(snapshot.Storage);
+        RefreshQueue(snapshot);
+
+        // Задача записи (сверка дня заново): ход, итог; закончилась — календарь и день заново.
+        Job = snapshot.Job ?? string.Empty;
+        if (_jobRunning != snapshot.JobRunning)
+        {
+            _jobRunning = snapshot.JobRunning;
+            RecheckDayCommand.NotifyCanExecuteChanged();
+        }
+
+        if (_jobWasRunning && !snapshot.JobRunning) _ = ReloadAsync();
+        _jobWasRunning = snapshot.JobRunning;
+
+        // Новая проверка каталога — календарь и день заново (статусы считаются по каталогу).
+        var checkedUtc = snapshot.Storage?.Summary?.RefreshedUtc;
+        if (checkedUtc != _catalogChecked && _recorderOk)
+        {
+            _catalogChecked = checkedUtc;
+            _ = ReloadAsync();
+        }
+        else if (_recorderOk && _calendarFailedAt is { } failed && DateTime.UtcNow - failed > TimeSpan.FromSeconds(10))
+        {
+            _calendarFailedAt = null; // каталог ещё не был готов или запись не отвечала — ещё раз
+            _ = ReloadAsync();
+        }
+    }
+
+    private void RefreshBudget(StorageSnapshot? storage)
+    {
+        if (storage is null)
+        {
+            UsedLine = "Запись старой версии: каталога хранилища у неё нет — «Обновить запись»";
+            return;
+        }
+
+        if (storage.Summary is { } summary)
+        {
+            Categories = string.Join(" · ", (summary.Usage ?? [])
+                .Where(u => u.Bytes > 0)
+                .OrderByDescending(u => u.Bytes)
+                .Select(u => $"{CatalogCategory.Describe(u.Category)} {DataWindowText.Size(u.Bytes)}"));
+        }
+
+        if (storage.Budget is not { } budget)
+        {
+            UsedLine = "Бюджет диска: " + (string.IsNullOrEmpty(storage.Status) ? "жду первой проверки каталога" : storage.Status);
+            return;
+        }
+
+        UsedLine = DataWindowText.Used(budget);
+        UsedFraction = budget.BudgetBytes > 0 ? (double)budget.UsedBytes / budget.BudgetBytes : 0;
+        Level = budget.Level;
+        Warnings = DataWindowText.Warnings(budget);
+        Next = budget.Next.Count > 0
+            ? [.. budget.Next.Select(n => $"{n.What} · {DataWindowText.Size(n.Bytes)}")]
+            : ["удалять пока нечего: всё под защитой правил"];
+    }
+
+    private void RefreshQueue(RecorderSnapshot snapshot)
+    {
+        var nowUs = snapshot.NowUs;
+        Queue = [.. snapshot.Venues.Select(v =>
+        {
+            var title = DataWindowText.Instrument(v.Instrument);
+            var limit = v.Session is { LimitedUntilUs: { } until } && until > nowUs
+                ? $"Ограничение биржи для запросов: ещё {MarketText.Seconds((until - nowUs) / 1e6)} с"
+                : string.Empty;
+            if (v.Queue is not { } q)
+            {
+                return new QueueViewModel(title, "Первая сверка с архивом — через 5 минут после запуска записи", string.Empty, limit, [], []);
+            }
+
+            var stopped = string.Join(" · ", new[] { q.Stopped is { } s ? "Проход остановлен: " + s : null, limit.Length > 0 ? limit : null }.OfType<string>());
+            return new QueueViewModel(
+                title,
+                q.Running is { } running ? "Сейчас: " + running : "Сейчас ничего не скачивается",
+                q.PassUtc is { } pass ? $"Последний проход {pass.ToLocalTime():dd.MM HH:mm}; следующий — через час после него" : string.Empty,
+                stopped,
+                [.. q.Waiting.Select(w => $"{w.Day:dd.MM} — {w.Text}")],
+                q.Checked is { } done
+                    ? done.Count > 0 ? [.. done.Select(c => $"{c.Day:dd.MM} — {c.Text}")] : ["сверенных дней пока нет"]
+                    : ["запись старой версии не сообщает последние сверки"]);
+        })];
+    }
+
+    private async Task MoveAsync(int months)
+    {
+        var next = _month.AddMonths(months);
+        if (DataWindowText.Month(next).From > DataWindowText.Month(Today).From) return;
+        _month = next;
+        UpdateMonthTitle();
+        NextMonthCommand.NotifyCanExecuteChanged();
+        Rows = [];
+        CalendarStatus = "Загружаю календарь…";
+        await LoadCalendarAsync();
+    }
+
+    private void UpdateMonthTitle()
+    {
+        var (from, to) = DataWindowText.Month(_month);
+        MonthTitle = DataWindowText.MonthTitle(from);
+        var today = Today;
+        var headers = new List<DayHeader>();
+        for (var day = from; day <= to; day = day.AddDays(1))
+        {
+            headers.Add(new DayHeader(day.Day.ToString(Inv), day == today ? "идёт" : string.Empty, day == today));
+        }
+
+        Headers = headers;
+    }
+
+    private async Task ReloadAsync()
+    {
+        await LoadCalendarAsync();
+        if (_selected is { } selected) await LoadDayAsync(selected.Instrument, selected.Day);
+    }
+
+    private async Task LoadCalendarAsync()
+    {
+        if (_calendarLoading)
+        {
+            _calendarAgain = true;
+            return;
+        }
+
+        _calendarLoading = true;
+        try
+        {
+            do
+            {
+                _calendarAgain = false;
+                var (from, to) = DataWindowText.Month(_month);
+                var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.Calendar, From = from.ToString("yyyy-MM-dd", Inv), To = to.ToString("yyyy-MM-dd", Inv) });
+                if (DataWindowText.Month(_month).From != from) continue; // месяц уже другой — запросить заново
+                if (!response.Ok || response.Calendar is not { } calendar)
+                {
+                    _calendarFailedAt = DateTime.UtcNow;
+                    _recorderOld = DataWindowText.IsOldRecorder(response.Error);
+                    CalendarStatus = _recorderOld
+                        ? "Запись старой версии не знает окна «Данные»: нажмите «Обновить запись»"
+                        : "Календаря нет: " + (response.Error ?? "запись не ответила");
+                    continue;
+                }
+
+                _recorderOld = false;
+                _calendarFailedAt = null;
+                Show(calendar);
+                Removed = response.Removals is { Count: > 0 } removals
+                    ? [.. removals.Select(DataWindowText.Removed)]
+                    : ["удалений по бюджету и сроку не было"];
+            }
+            while (_calendarAgain);
+        }
+        finally
+        {
+            _calendarLoading = false;
+        }
+    }
+
+    private void Show(CalendarView calendar)
+    {
+        var today = Today;
+        var rows = new List<CalendarRowViewModel>();
+        string? group = null;
+        foreach (var row in calendar.Rows)
+        {
+            var title = DataWindowText.Instrument(row.Instrument);
+            var cells = row.Cells.Select(c => new CalendarCellViewModel(
+                row.Instrument,
+                c,
+                DataWindowText.Tip(row.Instrument, row.Stream, row.Variant, c),
+                c.Day > today,
+                (instrument, day) => _ = OpenDayAsync(instrument, day))
+            {
+                IsSelected = _selected is { } s && s.Instrument == row.Instrument && s.Day == c.Day,
+            }).ToList();
+            rows.Add(new CalendarRowViewModel(title == group ? string.Empty : title, DataWindowText.Stream(row.Stream, row.Variant), cells));
+            group = title;
+        }
+
+        Rows = rows;
+        CalendarStatus = (calendar.CheckedUtc is { } at ? $"По проверке каталога {at.ToLocalTime():dd.MM HH:mm}" : "Каталог ещё не проверялся")
+                         + " · дни UTC · щелчок по клетке — день подробно";
+    }
+
+    private async Task OpenDayAsync(string instrument, DateOnly day)
+    {
+        _selected = (instrument, day);
+        OnPropertyChanged(nameof(HasDay));
+        foreach (var cell in Rows.SelectMany(r => r.Cells)) cell.IsSelected = cell.Instrument == instrument && cell.Day == day;
+        RecheckDayCommand.NotifyCanExecuteChanged();
+        DayTitle = $"{DataWindowText.Instrument(instrument)} · {day:dd.MM.yyyy} (UTC)";
+        DayStatus = "Загружаю день…";
+        Streams = [];
+        HasReport = false;
+        await LoadDayAsync(instrument, day);
+    }
+
+    private async Task LoadDayAsync(string instrument, DateOnly day)
+    {
+        var version = ++_dayVersion;
+        var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.Day, Instrument = instrument, Day = day.ToString("yyyy-MM-dd", Inv) });
+        if (version != _dayVersion) return; // уже открыт другой день
+        if (!response.Ok || response.DayView is not { } view)
+        {
+            DayStatus = DataWindowText.IsOldRecorder(response.Error)
+                ? "Запись старой версии не знает окна «Данные»: нажмите «Обновить запись»"
+                : "День не загружен: " + (response.Error ?? "запись не ответила");
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        Streams = [.. view.Streams.Select(line => new DayStreamViewModel(
+            DataWindowText.Stream(line.Stream, line.Variant),
+            DataWindowText.Symbol(line.Cell.State) + " " + DataWindowText.State(line.Cell.State)
+                + (line.Cell.MissingUs > 0 ? " · нет данных " + DataCalendar.Duration(line.Cell.MissingUs) : string.Empty)
+                + (line.Cell.Bytes > 0 ? " · " + DataWindowText.Size(line.Cell.Bytes) : string.Empty)
+                + (DataWindowText.Marks(line.Cell) is { Length: > 0 } marks ? " · " + marks : string.Empty)
+                + (line.Cell.Live ? " · день идёт" : string.Empty),
+            line.Cell.Text,
+            line.Cell.State == DayState.Full,
+            line.Cell.State == DayState.Partial,
+            line.Cell.State == DayState.Problem,
+            line.Cell.State == DayState.Removed,
+            DataWindowText.Strip(line, now),
+            DataWindowText.Spans(line),
+            DataWindowText.Files(line),
+            DataWindowText.Reconciliation(line.Completeness)))];
+        _reportPath = response.Report;
+        HasReport = response.Report is not null;
+        DayStatus = (view.CheckedUtc is { } at ? $"По проверке каталога {at.ToLocalTime():dd.MM HH:mm}" : "Каталог ещё не проверялся")
+                    + " · время отрезков — UTC · голубое — наша запись, фиолетовое — дозаполнено из архива, жёлтое — пропуск, тёмное — нет данных";
+    }
+
+    private bool CanRecheck() => _selected is { } s && s.Day < Today && !_jobRunning;
+
+    /// <summary>«Сверить день заново»: сверка обеих бирж за день с архивом, даже если день уже сверен (как «Проверить полноту»).</summary>
+    private async Task RecheckDayAsync()
+    {
+        if (_selected is not { } selected) return;
+        var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.CheckCompleteness, Day = selected.Day.ToString("yyyy-MM-dd", Inv) });
+        Job = response.Ok ? response.Message ?? "Сверка запущена" : "Сверка не запущена: " + response.Error;
+    }
+
+    private void OpenReport()
+    {
+        if (_reportPath is not { } path || _logsDirectory is not { } logs) return;
+        // Путь пришёл от записи: открыть можно только отчёт в logs\reports.
+        var full = Path.GetFullPath(path);
+        var reports = Path.GetFullPath(Path.Combine(logs, "reports")).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(reports, StringComparison.OrdinalIgnoreCase) || !full.EndsWith(".md", StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+        {
+            DayStatus = "Отчёт не открыт: его нет в " + reports;
+            return;
+        }
+
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo(full) { UseShellExecute = true });
+        }
+        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            DayStatus = "Отчёт не открыт: " + exception.Message + " · файл: " + full;
+        }
+    }
+
+    // ---------- Бюджет ----------
+
+    private bool BudgetBusy
+    {
+        set
+        {
+            _budgetBusy = value;
+            ApplyBudgetCommand.NotifyCanExecuteChanged();
+            ConfirmBudgetCommand.NotifyCanExecuteChanged();
+        }
+    }
+
+    /// <summary>
+    /// «Применить»: сначала запись считает, что удалится с новым бюджетом. Удалять нечего — бюджет применяется сразу;
+    /// есть что — окно показывает что и сколько и ждёт подтверждения (план 4А.9).
+    /// </summary>
+    private async Task ApplyBudgetAsync()
+    {
+        CancelBudget();
+        if (!int.TryParse(BudgetInput.Trim(), NumberStyles.Integer, Inv, out var gb) || gb < AppSettings.MinDiskBudgetGb || gb > AppSettings.MaxDiskBudgetGb)
+        {
+            BudgetMessage = $"Бюджет — целое число ГБ от {AppSettings.MinDiskBudgetGb} до {AppSettings.MaxDiskBudgetGb}";
+            return;
+        }
+
+        if (!_recorderOk)
+        {
+            BudgetMessage = "Запись не отвечает: бюджет меняется, когда запись работает (она же и удаляет по бюджету)";
+            return;
+        }
+
+        BudgetBusy = true;
+        try
+        {
+            BudgetMessage = "Считаю, что удалится с новым бюджетом…";
+            var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.BudgetPreview, BudgetGb = gb });
+            if (!response.Ok || response.Preview is not { } preview)
+            {
+                if (DataWindowText.IsOldRecorder(response.Error))
+                {
+                    _recorderOld = true;
+                    BudgetMessage = "Запись старой версии не умеет показать, что удалится: нажмите «Обновить запись», потом «Применить» ещё раз";
+                }
+                else
+                {
+                    BudgetMessage = "Бюджет не изменён: " + (response.Error ?? "запись не ответила");
+                }
+
+                return;
+            }
+
+            if (DataWindowText.Confirm(preview) is { } confirm)
+            {
+                _pendingBudget = gb;
+                ConfirmText = confirm;
+                ConfirmLines = DataWindowText.ConfirmLines(preview);
+                ConfirmVisible = true;
+                BudgetMessage = string.Empty;
+                return;
+            }
+
+            await SetBudgetAsync(gb, DataWindowText.Applied(preview));
+        }
+        finally
+        {
+            BudgetBusy = false;
+        }
+    }
+
+    private async Task ConfirmBudgetAsync()
+    {
+        if (_pendingBudget is not { } gb) return;
+        ConfirmVisible = false;
+        _pendingBudget = null;
+        BudgetBusy = true;
+        try
+        {
+            await SetBudgetAsync(gb, $"Бюджет {gb} ГБ применён: запись удаляет самое старое из разрешённого — ход виден ниже и в «Диагностике».");
+        }
+        finally
+        {
+            BudgetBusy = false;
+        }
+    }
+
+    private void CancelBudget()
+    {
+        if (!ConfirmVisible) return;
+        ConfirmVisible = false;
+        _pendingBudget = null;
+        BudgetMessage = "Бюджет не изменён";
+    }
+
+    private async Task SetBudgetAsync(int gb, string done)
+    {
+        var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.SetBudget, BudgetGb = gb });
+        if (!response.Ok)
+        {
+            BudgetMessage = "Бюджет не изменён: " + response.Error;
+            return;
+        }
+
+        // Запись взяла бюджет сразу; настройка — чтобы он остался и после перезапуска записи.
+        var problem = _saveBudget(gb);
+        BudgetInput = gb.ToString(Inv);
+        BudgetMessage = done
+                        + (response.Message is { } message && message.Contains("применится", StringComparison.Ordinal) ? " " + char.ToUpper(message[0], Format.Russian) + message[1..] + "." : string.Empty)
+                        + (problem is null ? string.Empty : $" НЕ СОХРАНЁН В НАСТРОЙКАХ ({problem}): после перезапуска записи вернётся прежний.");
+    }
+
+    private async Task UpdateRecorderAsync()
+    {
+        var exe = Environment.ProcessPath;
+        if (exe is null) return;
+        var response = await _link.CommandAsync(new RecorderRequest { Op = RecorderOp.Restart, Exe = exe });
+        _recorderNote = response.Ok
+            ? "Запись перезапускается на версии окна: перерыв 10–20 секунд виден в журнале качества."
+            : "Запись не обновлена: " + response.Error;
+        if (response.Ok) _recorderOld = false;
+        Refresh();
+    }
+}

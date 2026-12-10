@@ -12,6 +12,7 @@
   <Window.KeyBindings>
     <KeyBinding Gesture="Ctrl+Shift+L" Command="{Binding LockCommand}" />
     <KeyBinding Gesture="Ctrl+Shift+D" Command="{Binding DiagnosticsCommand}" />
+    <KeyBinding Gesture="Ctrl+Shift+B" Command="{Binding DataCommand}" />
   </Window.KeyBindings>
   <Window.Styles>
     <Style Selector="TextBlock.buy">
@@ -40,8 +41,9 @@
                 ToolTip.Tip="Новая сборка уже скачана в C:\Quantum Book\app\versions. Перезапуск займёт несколько секунд; пропуск записи будет виден в журнале качества."
                 Command="{Binding RestartCommand}" />
         <TextBlock Grid.Column="2" Classes="muted" Margin="16,0" VerticalAlignment="Center" Text="{Binding DataPath}" TextTrimming="CharacterEllipsis" />
-        <TextBlock Grid.Column="3" Classes="muted" Classes.diskWarn="{Binding DiskWarn}" Classes.diskBad="{Binding DiskBad}"
-                   Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding DiskText}" ToolTip.Tip="{Binding DiskTip}" />
+        <Button Grid.Column="3" Classes="link" Margin="0,0,16,0" VerticalAlignment="Center" ToolTip.Tip="{Binding DiskTip}" Command="{Binding DataCommand}">
+          <TextBlock Classes="muted" Classes.diskWarn="{Binding DiskWarn}" Classes.diskBad="{Binding DiskBad}" Text="{Binding DiskText}" />
+        </Button>
         <TextBlock Grid.Column="4" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding MemoryText}" />
         <TextBlock Grid.Column="5" Classes="muted" Margin="0,0,16,0" VerticalAlignment="Center" Text="{Binding AutoLockText}" />
         <Button Grid.Column="6" Classes="link" Margin="0,0,16,0" Content="Диагностика · Ctrl+Shift+D" Command="{Binding DiagnosticsCommand}" />
