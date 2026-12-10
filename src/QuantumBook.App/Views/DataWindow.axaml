@@ -1,0 +1,407 @@
+<!-- Окно «Данные» (план 4А.9): диск и бюджет, календарь месяца, день подробно, очередь загрузок архивов. Данные — от записи (ADR-0014). -->
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:sys="using:System"
+        xmlns:vm="using:QuantumBook.App.ViewModels"
+        xmlns:views="using:QuantumBook.App.Views"
+        x:Class="QuantumBook.App.Views.DataWindow"
+        x:DataType="vm:DataViewModel"
+        Title="Quantum Book — данные"
+        Icon="/Assets/quantum-book.ico"
+        Width="1320" Height="900" MinWidth="1000" MinHeight="560"
+        WindowStartupLocation="CenterOwner">
+  <Window.KeyBindings>
+    <KeyBinding Gesture="F5" Command="{Binding ReloadCommand}" />
+    <KeyBinding Gesture="Alt+Left" Command="{Binding PreviousMonthCommand}" />
+    <KeyBinding Gesture="Alt+Right" Command="{Binding NextMonthCommand}" />
+  </Window.KeyBindings>
+  <Window.Styles>
+    <Style Selector="TextBlock.ok, SelectableTextBlock.ok">
+      <Setter Property="Foreground" Value="{StaticResource QbOk}" />
+    </Style>
+    <Style Selector="TextBlock.warn, SelectableTextBlock.warn">
+      <Setter Property="Foreground" Value="{StaticResource QbWarn}" />
+    </Style>
+    <Style Selector="TextBlock.bad, SelectableTextBlock.bad">
+      <Setter Property="Foreground" Value="{StaticResource QbBadText}" />
+    </Style>
+    <Style Selector="TextBlock.removed, SelectableTextBlock.removed">
+      <Setter Property="Foreground" Value="{StaticResource QbMuted}" />
+    </Style>
+    <!-- В теме muted/faint только у TextBlock: у выделяемого текста окна — те же цвета. -->
+    <Style Selector="SelectableTextBlock.muted">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{StaticResource QbMuted}" />
+    </Style>
+    <Style Selector="SelectableTextBlock.faint">
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="Foreground" Value="{StaticResource QbFaint}" />
+    </Style>
+    <Style Selector="SelectableTextBlock.mono">
+      <Setter Property="FontFamily" Value="Consolas, Cascadia Mono, monospace" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+    <Style Selector="TextBlock.tiny">
+      <Setter Property="FontSize" Value="10" />
+      <Setter Property="Foreground" Value="{StaticResource QbFaint}" />
+    </Style>
+    <Style Selector="Border.swatch">
+      <Setter Property="Width" Value="14" />
+      <Setter Property="Height" Value="10" />
+      <Setter Property="CornerRadius" Value="2" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <!-- Клетка календаря: и цвет, и знак (смысл не держится на одном цвете). -->
+    <Style Selector="Button.cell">
+      <Setter Property="Width" Value="30" />
+      <Setter Property="Height" Value="24" />
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="Margin" Value="1" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="CornerRadius" Value="3" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{StaticResource QbMuted}" />
+      <Setter Property="BorderBrush" Value="{StaticResource QbLineSoft}" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <Style Selector="Button.cell.full">
+      <Setter Property="Background" Value="#0F3A2E" />
+      <Setter Property="Foreground" Value="{StaticResource QbOk}" />
+    </Style>
+    <Style Selector="Button.cell.partial">
+      <Setter Property="Background" Value="#3A3214" />
+      <Setter Property="Foreground" Value="{StaticResource QbWarn}" />
+    </Style>
+    <Style Selector="Button.cell.problem">
+      <Setter Property="Background" Value="#3D1A20" />
+      <Setter Property="Foreground" Value="{StaticResource QbBadText}" />
+    </Style>
+    <Style Selector="Button.cell.removed">
+      <Setter Property="Background" Value="#1E2A3D" />
+      <Setter Property="Foreground" Value="{StaticResource QbMuted}" />
+    </Style>
+    <Style Selector="Button.cell.live">
+      <Setter Property="BorderBrush" Value="{StaticResource QbAccent}" />
+    </Style>
+    <Style Selector="Button.cell.selected">
+      <Setter Property="BorderBrush" Value="{StaticResource QbText}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <!-- Наведение и нажатие не перекрашивают клетку: только рамка светлее. -->
+    <Style Selector="Button.cell:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.cell:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource QbSurface2}" />
+      <Setter Property="Foreground" Value="{StaticResource QbText}" />
+      <Setter Property="BorderBrush" Value="{StaticResource QbAccentLight}" />
+    </Style>
+    <Style Selector="Button.cell.full:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.cell.full:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#0F3A2E" />
+      <Setter Property="Foreground" Value="{StaticResource QbOk}" />
+    </Style>
+    <Style Selector="Button.cell.partial:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.cell.partial:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#3A3214" />
+      <Setter Property="Foreground" Value="{StaticResource QbWarn}" />
+    </Style>
+    <Style Selector="Button.cell.problem:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.cell.problem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#3D1A20" />
+      <Setter Property="Foreground" Value="{StaticResource QbBadText}" />
+    </Style>
+    <Style Selector="Button.cell.removed:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.cell.removed:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#1E2A3D" />
+      <Setter Property="Foreground" Value="{StaticResource QbMuted}" />
+    </Style>
+    <Style Selector="Button.cell:disabled /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="{StaticResource QbBg}" />
+    </Style>
+  </Window.Styles>
+
+  <DockPanel Margin="16">
+    <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,12">
+      <StackPanel Orientation="Horizontal" Spacing="10">
+        <views:QuantumMark Width="24" Height="24" Simple="True" VerticalAlignment="Center" />
+        <TextBlock Classes="h2" VerticalAlignment="Center" Text="Данные" />
+        <TextBlock Classes="muted" VerticalAlignment="Center"
+                   Text="что записано за каждый день, где пропуски и почему, диск и загрузки архивов · F5 — обновить" />
+      </StackPanel>
+      <SelectableTextBlock Classes="warn" IsVisible="{Binding HasJob}" Text="{Binding Job}" TextWrapping="Wrap" />
+      <Border Classes="warning" IsVisible="{Binding HasRecorderLine}">
+        <Grid ColumnDefinitions="*,Auto">
+          <SelectableTextBlock VerticalAlignment="Center" Text="{Binding RecorderLine}" TextWrapping="Wrap" />
+          <Button Grid.Column="1" Classes="qb primary" Margin="8,0,0,0" VerticalAlignment="Center" Content="Обновить запись"
+                  IsVisible="{Binding RecorderOld}"
+                  ToolTip.Tip="Запись перезапустится на версии этого окна: перерыв 10–20 секунд, он будет виден в журнале качества"
+                  Command="{Binding UpdateRecorderCommand}" />
+        </Grid>
+      </Border>
+    </StackPanel>
+
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+      <StackPanel Spacing="12">
+
+        <!-- 1. Диск и бюджет -->
+        <Border Classes="card">
+          <Grid ColumnDefinitions="*,24,420" RowDefinitions="Auto,Auto">
+            <StackPanel Spacing="6">
+              <TextBlock Classes="section" Text="Диск и бюджет" />
+              <SelectableTextBlock Text="{Binding UsedLine}" TextWrapping="Wrap" />
+              <views:BudgetBar Height="10" Margin="0,4" Fraction="{Binding UsedFraction}" Level="{Binding Level}" />
+              <TextBlock Classes="faint" Text="белые отметки: 80 % — жёлтое предупреждение, 95 % — удаление самого старого до 90 %" />
+              <SelectableTextBlock Classes="muted" Text="{Binding Categories}" TextWrapping="Wrap" />
+              <ItemsControl ItemsSource="{Binding Warnings}" IsVisible="{Binding HasWarnings}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="sys:String">
+                    <SelectableTextBlock Classes="warn" Text="{Binding}" TextWrapping="Wrap" />
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+            <StackPanel Grid.Column="2" Spacing="6">
+              <TextBlock Classes="section" Text="Бюджет, ГБ" />
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBox Classes="qb" Text="{Binding BudgetInput}" PlaceholderText="300" IsEnabled="{Binding BudgetIdle}" />
+                <Button Grid.Column="1" Classes="qb primary" Margin="8,0,0,0" Content="Применить"
+                        ToolTip.Tip="Запись берёт новый бюджет сразу, без перезапуска и перерыва в данных. Если что-то удалится — сначала покажу что и сколько"
+                        Command="{Binding ApplyBudgetCommand}" />
+              </Grid>
+              <SelectableTextBlock Classes="muted" IsVisible="{Binding HasBudgetMessage}" Text="{Binding BudgetMessage}" TextWrapping="Wrap" />
+              <Border Classes="warning" IsVisible="{Binding ConfirmVisible}">
+                <StackPanel Spacing="6">
+                  <SelectableTextBlock Text="{Binding ConfirmText}" TextWrapping="Wrap" />
+                  <ScrollViewer MaxHeight="160">
+                    <ItemsControl ItemsSource="{Binding ConfirmLines}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="sys:String">
+                          <SelectableTextBlock Classes="mono" Text="{Binding}" />
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </ScrollViewer>
+                  <Grid ColumnDefinitions="*,8,*">
+                    <Button Classes="qb primary" Content="Удалить и применить" Command="{Binding ConfirmBudgetCommand}" />
+                    <Button Grid.Column="2" Classes="qb secondary" Content="Отмена" Command="{Binding CancelBudgetCommand}" />
+                  </Grid>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+            <Grid Grid.Row="1" Grid.ColumnSpan="3" ColumnDefinitions="*,24,*" Margin="0,10,0,0">
+              <StackPanel Spacing="2">
+                <TextBlock Classes="label" Text="Уйдёт первым, если место кончится" />
+                <ItemsControl ItemsSource="{Binding Next}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="sys:String">
+                      <SelectableTextBlock Classes="mono" Text="{Binding}" />
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+              <StackPanel Grid.Column="2" Spacing="2">
+                <TextBlock Classes="label" Text="Последние удаления (из removed.jsonl)" />
+                <ItemsControl ItemsSource="{Binding Removed}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="sys:String">
+                      <SelectableTextBlock Classes="mono" Text="{Binding}" />
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Grid>
+          </Grid>
+        </Border>
+
+        <!-- 2. Календарь -->
+        <Border Classes="card">
+          <StackPanel Spacing="8">
+            <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto">
+              <Button Classes="qb secondary" MinHeight="30" Width="36" Padding="0" Content="◀" ToolTip.Tip="Прошлый месяц (Alt+←)"
+                      Command="{Binding PreviousMonthCommand}" />
+              <TextBlock Grid.Column="1" Classes="h2" Width="190" Margin="12,0" HorizontalAlignment="Center" TextAlignment="Center"
+                         VerticalAlignment="Center" Text="{Binding MonthTitle}" />
+              <Button Grid.Column="2" Classes="qb secondary" MinHeight="30" Width="36" Padding="0" Content="▶" ToolTip.Tip="Следующий месяц (Alt+→)"
+                      Command="{Binding NextMonthCommand}" />
+              <SelectableTextBlock Grid.Column="3" Classes="muted" Margin="16,0" VerticalAlignment="Center" Text="{Binding CalendarStatus}" TextWrapping="Wrap" />
+              <Button Grid.Column="4" Classes="qb secondary" MinHeight="30" Content="Обновить" ToolTip.Tip="Календарь и день заново (F5)"
+                      Command="{Binding ReloadCommand}" />
+            </Grid>
+            <WrapPanel>
+              <TextBlock Classes="ok" Margin="0,0,14,0" Text="✓ полный" />
+              <TextBlock Classes="warn" Margin="0,0,14,0" Text="! с пропусками" />
+              <TextBlock Classes="muted" Margin="0,0,14,0" Text="пусто — нет данных" />
+              <TextBlock Classes="bad" Margin="0,0,14,0" Text="× проблема" />
+              <TextBlock Classes="removed" Margin="0,0,14,0" Text="⌫ удалён по бюджету" />
+              <TextBlock Classes="muted" Margin="0,0,14,0" Text="А — дозаполнено из архива · ? — сделки не сверены с архивом · голубая рамка — день идёт" />
+            </WrapPanel>
+            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+              <StackPanel>
+                <StackPanel Orientation="Horizontal">
+                  <Border Width="170" />
+                  <ItemsControl ItemsSource="{Binding Headers}">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate>
+                        <StackPanel Orientation="Horizontal" />
+                      </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:DayHeader">
+                        <StackPanel Width="32">
+                          <TextBlock Classes="faint" Classes.ok="{Binding IsToday}" HorizontalAlignment="Center" Text="{Binding Number}" />
+                          <TextBlock Classes="tiny" HorizontalAlignment="Center" Text="{Binding Caption}" />
+                        </StackPanel>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+                <ItemsControl ItemsSource="{Binding Rows}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:CalendarRowViewModel">
+                      <StackPanel>
+                        <TextBlock Classes="section" Margin="0,8,0,2" IsVisible="{Binding HasGroup}" Text="{Binding Group}" />
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock Width="170" Classes="muted" VerticalAlignment="Center" Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                          <ItemsControl ItemsSource="{Binding Cells}">
+                            <ItemsControl.ItemsPanel>
+                              <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal" />
+                              </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate x:DataType="vm:CalendarCellViewModel">
+                                <Button Classes="cell" Classes.full="{Binding IsFull}" Classes.partial="{Binding IsPartial}" Classes.problem="{Binding IsProblem}"
+                                        Classes.removed="{Binding IsRemoved}" Classes.live="{Binding IsLive}" Classes.selected="{Binding IsSelected}"
+                                        ToolTip.Tip="{Binding Tip}" Command="{Binding OpenCommand}">
+                                  <StackPanel Orientation="Horizontal" Spacing="1">
+                                    <TextBlock FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Text="{Binding Symbol}" />
+                                    <TextBlock FontSize="9" VerticalAlignment="Center" Text="{Binding Marks}" />
+                                  </StackPanel>
+                                </Button>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                        </StackPanel>
+                      </StackPanel>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </ScrollViewer>
+          </StackPanel>
+        </Border>
+
+        <Grid ColumnDefinitions="*,12,400">
+          <!-- 3. День -->
+          <Border Classes="card" VerticalAlignment="Top">
+            <StackPanel Spacing="6">
+              <Grid ColumnDefinitions="*,Auto,Auto">
+                <TextBlock Classes="section" VerticalAlignment="Center" Text="{Binding DayTitle}" />
+                <Button Grid.Column="1" Classes="qb secondary" MinHeight="30" Margin="8,0,0,0" Content="Открыть отчёт полноты"
+                        IsVisible="{Binding HasReport}" ToolTip.Tip="Отчёт сверки сделок с архивом биржи за этот день (logs\reports)"
+                        Command="{Binding OpenReportCommand}" />
+                <Button Grid.Column="2" Classes="qb secondary" MinHeight="30" Margin="8,0,0,0" Content="Сверить день заново"
+                        IsVisible="{Binding HasDay}"
+                        ToolTip.Tip="Сделки обеих бирж за этот день UTC сверяются с дневным архивом заново, даже если день уже сверен; сегодняшний день сверить нельзя — архива ещё нет"
+                        Command="{Binding RecheckDayCommand}" />
+              </Grid>
+              <SelectableTextBlock Classes="muted" Text="{Binding DayStatus}" TextWrapping="Wrap" />
+              <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding HasDay}">
+                <Border Classes="swatch" Background="#3FB8FF" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="наша запись" />
+                <Border Classes="swatch" Background="#B48CFF" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="дозаполнено из архива" />
+                <Border Classes="swatch" Background="#FFD45E" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="пропуск" />
+                <Border Classes="swatch" Background="#6B7A90" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="не проверено" />
+                <Border Classes="swatch" Background="#1C3354" /><TextBlock Classes="faint" Margin="0,0,10,0" Text="нет данных" />
+                <Border Classes="swatch" Background="#0B1729" BorderBrush="#1C3354" BorderThickness="1" /><TextBlock Classes="faint" Text="ещё не видно (сегодня)" />
+              </StackPanel>
+              <ItemsControl ItemsSource="{Binding Streams}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:DayStreamViewModel">
+                    <StackPanel Spacing="4" Margin="0,10,0,0">
+                      <Grid ColumnDefinitions="170,*">
+                        <TextBlock Classes="label" VerticalAlignment="Center" Text="{Binding Title}" />
+                        <TextBlock Grid.Column="1" VerticalAlignment="Center" Classes.ok="{Binding IsFull}" Classes.warn="{Binding IsPartial}"
+                                   Classes.bad="{Binding IsProblem}" Classes.removed="{Binding IsRemoved}" Text="{Binding State}" />
+                      </Grid>
+                      <SelectableTextBlock Classes="muted" Text="{Binding Text}" TextWrapping="Wrap" />
+                      <views:DayStrip Height="14" Parts="{Binding Strip}" />
+                      <Grid ColumnDefinitions="*,*,*,*">
+                        <TextBlock Classes="tiny" Text="00" />
+                        <TextBlock Grid.Column="1" Classes="tiny" Text="06" />
+                        <TextBlock Grid.Column="2" Classes="tiny" Text="12" />
+                        <TextBlock Grid.Column="3" Classes="tiny" Text="18" />
+                        <TextBlock Grid.Column="3" Classes="tiny" HorizontalAlignment="Right" Text="24" />
+                      </Grid>
+                      <ScrollViewer MaxHeight="180" IsVisible="{Binding HasSpans}">
+                        <ItemsControl ItemsSource="{Binding Spans}">
+                          <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="sys:String">
+                              <SelectableTextBlock Classes="mono" Text="{Binding}" />
+                            </DataTemplate>
+                          </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                      </ScrollViewer>
+                      <TextBlock Classes="faint" IsVisible="{Binding HasReconciliation}" Text="Сверка сделок с архивом биржи" />
+                      <ItemsControl ItemsSource="{Binding Reconciliation}" IsVisible="{Binding HasReconciliation}">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="sys:String">
+                            <SelectableTextBlock Classes="mono" Text="{Binding}" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                      <TextBlock Classes="faint" IsVisible="{Binding HasFiles}" Text="Файлы дня" />
+                      <ItemsControl ItemsSource="{Binding Files}" IsVisible="{Binding HasFiles}">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="sys:String">
+                            <SelectableTextBlock Classes="mono" Text="{Binding}" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                    </StackPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
+          <!-- 4. Очередь загрузок -->
+          <Border Grid.Column="2" Classes="card" VerticalAlignment="Top">
+            <StackPanel Spacing="6">
+              <TextBlock Classes="section" Text="Загрузки архивов бирж" />
+              <TextBlock Classes="faint" TextWrapping="Wrap"
+                         Text="Сделки за прошлые дни сверяются с дневными архивами Binance и Bybit и дозаполняются из них: первый проход через 5 минут после запуска записи, потом раз в час." />
+              <ItemsControl ItemsSource="{Binding Queue}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:QueueViewModel">
+                    <StackPanel Spacing="3" Margin="0,8,0,0">
+                      <TextBlock Classes="label" Text="{Binding Title}" />
+                      <SelectableTextBlock Text="{Binding Running}" TextWrapping="Wrap" />
+                      <SelectableTextBlock Classes="muted" Text="{Binding Pass}" TextWrapping="Wrap" />
+                      <SelectableTextBlock Classes="warn" IsVisible="{Binding HasStopped}" Text="{Binding Stopped}" TextWrapping="Wrap" />
+                      <TextBlock Classes="faint" IsVisible="{Binding HasWaiting}" Text="Ждут:" />
+                      <ItemsControl ItemsSource="{Binding Waiting}" IsVisible="{Binding HasWaiting}">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="sys:String">
+                            <SelectableTextBlock Classes="mono" Text="{Binding}" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                      <TextBlock Classes="faint" Text="Последние сверки:" />
+                      <ItemsControl ItemsSource="{Binding Checked}">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="sys:String">
+                            <SelectableTextBlock Classes="mono" Text="{Binding}" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                    </StackPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</Window>

@@ -114,6 +114,12 @@ public enum RecorderOp
 
     /// <summary>Окно «Данные»: новый бюджет диска <see cref="RecorderRequest.BudgetGb"/> — сразу, без перезапуска записи (TD32).</summary>
     SetBudget,
+
+    /// <summary>
+    /// Окно «Данные»: что удалится, если поставить бюджет <see cref="RecorderRequest.BudgetGb"/> (ничего не меняет). Окно
+    /// показывает это и спрашивает подтверждение до <see cref="SetBudget"/> (план 4А.9).
+    /// </summary>
+    BudgetPreview,
 }
 
 public sealed record RecorderRequest
@@ -137,6 +143,13 @@ public sealed record RecorderRequest
 
     /// <summary>Новый бюджет диска, ГБ.</summary>
     public int? BudgetGb { get; init; }
+
+    /// <summary>
+    /// К <see cref="RecorderOp.SetBudget"/>: по какой проверке окно показало «что удалится»
+    /// (<see cref="BudgetPreview.CheckedUtc"/>). Удаляется только показанное и подтверждённое; каталог с тех пор
+    /// проверен заново — бюджет не меняется, окно считает заново.
+    /// </summary>
+    public DateTime? ConfirmedCheckedUtc { get; init; }
 }
 
 public sealed record RecorderResponse
@@ -157,6 +170,12 @@ public sealed record RecorderResponse
 
     /// <summary>Отчёт полноты инструмента за день (<c>logs\reports\completeness-…md</c>), если есть.</summary>
     public string? Report { get; init; }
+
+    /// <summary>Что удалится с новым бюджетом (на запрос <see cref="RecorderOp.BudgetPreview"/>).</summary>
+    public BudgetPreview? Preview { get; init; }
+
+    /// <summary>Команда запустила задачу записи (ход виден в <see cref="RecorderSnapshot.Job"/>); иначе — применится позже.</summary>
+    public bool? JobStarted { get; init; }
 
     public static RecorderResponse Fail(string error) => new() { Ok = false, Error = error };
 }
@@ -222,14 +241,38 @@ public sealed record BudgetSnapshot(
 /// <summary>Файл в строке бюджета: что, сколько, когда удалён и почему не удалён (<paramref name="Error"/>).</summary>
 public sealed record BudgetLine(string What, long Bytes, DateTime? AtUtc = null, string? Error = null);
 
+/// <summary>
+/// Что сделает новый бюджет (<see cref="RecorderOp.BudgetPreview"/>), по последней проверке каталога
+/// (<paramref name="CheckedUtc"/>): занято, уровень с новым бюджетом, что удалится (<paramref name="Remove"/> — первые
+/// <see cref="MaxLines"/> файлов, всего <paramref name="RemoveFiles"/> на <paramref name="RemoveBytes"/> байт), не
+/// останется ли бюджет превышен и почему удаление будет отложено (<paramref name="Note"/>: часы ПК, журнал).
+/// </summary>
+public sealed record BudgetPreview(
+    long UsedBytes,
+    long BudgetBytes,
+    long? FreeBytes,
+    BudgetLevel Level,
+    bool LowDisk,
+    bool Exceeded,
+    IReadOnlyList<BudgetLine> Remove,
+    int RemoveFiles,
+    long RemoveBytes,
+    DateTime? CheckedUtc,
+    string? Note = null)
+{
+    /// <summary>Сколько файлов перечислять поимённо.</summary>
+    public const int MaxLines = 40;
+}
+
 public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null, string? Rebuild = null, string? Completeness = null, ArchiveDownloads? Queue = null);
 
 /// <summary>
 /// Очередь загрузок архивов инструмента для окна «Данные» (план 4А.9): что качается сейчас (<paramref name="Running"/>),
 /// какие дни ждут и почему (<paramref name="Waiting"/>: архив не вышел, повтор около…, только по кнопке), почему проход
-/// остановлен (<paramref name="Stopped"/>: ограничение биржи, бюджет диска) и когда кончился последний проход.
+/// остановлен (<paramref name="Stopped"/>: ограничение биржи, бюджет диска), когда кончился последний проход и последние
+/// сверенные дни с итогом (<paramref name="Checked"/>; у записи старше 4А.9б — <see langword="null"/>).
 /// </summary>
-public sealed record ArchiveDownloads(string? Running, IReadOnlyList<ArchiveWaitingDay> Waiting, string? Stopped, DateTime? PassUtc);
+public sealed record ArchiveDownloads(string? Running, IReadOnlyList<ArchiveWaitingDay> Waiting, string? Stopped, DateTime? PassUtc, IReadOnlyList<ArchiveWaitingDay>? Checked = null);
 
 public sealed record ArchiveWaitingDay(DateOnly Day, string Text);
 

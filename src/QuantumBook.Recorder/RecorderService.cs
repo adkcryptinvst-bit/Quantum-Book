@@ -56,7 +56,8 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
             RecorderOp.CheckStorage => StartJob("Проверяю хранилище полностью…", CheckStorageAsync),
             RecorderOp.Calendar => Calendar(request.From, request.To),
             RecorderOp.Day => Day(request.Instrument, request.Day),
-            RecorderOp.SetBudget => SetBudget(request.BudgetGb),
+            RecorderOp.SetBudget => SetBudget(request.BudgetGb, request.ConfirmedCheckedUtc),
+            RecorderOp.BudgetPreview => BudgetPreview(request.BudgetGb),
             _ => RecorderResponse.Fail($"неизвестный запрос {request.Op}"),
         };
     }
@@ -110,13 +111,15 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
     public const int MaxBudgetGb = Core.Profile.AppSettings.MaxDiskBudgetGb;
 
     /// <summary>
-    /// Новый бюджет диска сразу (TD32). Настройку сохраняет окно. Если можно — сразу проверка каталога: она и применит
-    /// бюджет (удаление с 95 %); идёт другая задача — бюджет применится обычной проверкой (не позже чем через 10 минут).
+    /// Новый бюджет диска сразу (TD32). Настройку сохраняет окно. Удаляется только то, что окно показало и ADK
+    /// подтвердил (<paramref name="confirmedCheckedUtc"/>, <see cref="MarketHost.SetBudget"/>). Если можно — сразу
+    /// проверка каталога: она и применит бюджет; идёт другая задача — бюджет применится обычной проверкой (не позже
+    /// чем через 10 минут).
     /// </summary>
-    private RecorderResponse SetBudget(int? gb)
+    private RecorderResponse SetBudget(int? gb, DateTime? confirmedCheckedUtc)
     {
         if (gb is not { } value || value < MinBudgetGb || value > MaxBudgetGb) return RecorderResponse.Fail($"бюджет диска — целое число от {MinBudgetGb} до {MaxBudgetGb} ГБ");
-        _host.SetBudget(value);
+        if (_host.SetBudget(value, confirmedCheckedUtc) is { } refused) return RecorderResponse.Fail(refused);
         var started = StartJob($"Бюджет диска {value} ГБ: проверяю каталог…", async (progress, cancel) =>
         {
             var result = await _host.RefreshCatalogAsync(full: false, new Progress<string>(m => progress.Report($"Бюджет диска {value} ГБ: {m}")), cancel).ConfigureAwait(false);
@@ -125,8 +128,18 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
         return new RecorderResponse
         {
             Ok = true,
-            Message = started.Ok ? $"бюджет диска {value} ГБ" : $"бюджет диска {value} ГБ; применится при обычной проверке каталога (не позже чем через 10 минут)",
+            JobStarted = started.Ok,
+            Message = started.Ok ? $"бюджет диска {value} ГБ" : $"бюджет диска {value} ГБ; идёт другая задача — применится при следующей проверке каталога (обычно в пределах 10 минут), удалится только показанное",
         };
+    }
+
+    /// <summary>Что удалится с новым бюджетом: окно показывает это и спрашивает подтверждение до <see cref="RecorderOp.SetBudget"/>.</summary>
+    private RecorderResponse BudgetPreview(int? gb)
+    {
+        if (gb is not { } value || value < MinBudgetGb || value > MaxBudgetGb) return RecorderResponse.Fail($"бюджет диска — целое число от {MinBudgetGb} до {MaxBudgetGb} ГБ");
+        return _host.PreviewBudget(value) is { } preview
+            ? new RecorderResponse { Ok = true, Preview = preview }
+            : RecorderResponse.Fail("бюджет ещё не проверялся (первая проверка каталога — через 2 минуты после запуска записи)");
     }
 
     private static bool TryDay(string? text, out DateOnly day)
@@ -248,7 +261,20 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
             null => $"{r.Venue.Name}: " + (r.Pass.Stopped ?? "нечего сверять (нет записи за этот день)"),
         });
         var summary = ArchiveBackfill.SummaryPath(Path.Combine(_host.LogsDirectory, "reports"), day);
-        return string.Join("\n", lines) + (File.Exists(summary) ? "\nОтчёт: " + summary : string.Empty);
+        var text = string.Join("\n", lines) + (File.Exists(summary) ? "\nОтчёт: " + summary : string.Empty);
+
+        // Итог сверки попадает в календарь окна «Данные» через каталог: проверить его сразу, а не через 10 минут.
+        try
+        {
+            progress.Report($"Полнота за {day:yyyy-MM-dd}: обновляю каталог для окна «Данные»…");
+            await _host.RefreshCatalogAsync(full: false, progress: null, cancel).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
+        {
+            text += "\nКаталог не обновлён (окно «Данные» покажет итог после следующей проверки): " + exception.Message;
+        }
+
+        return text;
     }
 
     private async Task<string> CheckStorageAsync(IProgress<string> progress, CancellationToken cancel)
