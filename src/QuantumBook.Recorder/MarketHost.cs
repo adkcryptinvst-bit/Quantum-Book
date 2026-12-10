@@ -8,6 +8,7 @@ using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Instruments;
 using QuantumBook.MarketData.Pipeline;
 using QuantumBook.MarketData.Serialization;
+using QuantumBook.Storage.Catalog;
 using QuantumBook.Storage.Fixtures;
 using QuantumBook.Storage.RawJournal;
 using QuantumBook.Storage.Segments;
@@ -22,6 +23,7 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
     private VenueSession? _session;
     private string? _startup = "загрузка спецификации инструмента…";
     private string? _rebuild;
+    private InstrumentSpec? _cachedSpec;
 
     public InstrumentId Id { get; } = id;
     public RawJournalWriter Journal { get; } = journal;
@@ -40,6 +42,13 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
     {
         get => Volatile.Read(ref _startup);
         set => Volatile.Write(ref _startup, value);
+    }
+
+    /// <summary>Спецификация из кэша до запуска сессии: прежняя версия для истории версий (<see cref="SpecHistory"/>).</summary>
+    public InstrumentSpec? CachedSpec
+    {
+        get => Volatile.Read(ref _cachedSpec);
+        set => Volatile.Write(ref _cachedSpec, value);
     }
 
     /// <summary>Пересборка прошлых дней из журнала: что идёт или чем кончилась (<see langword="null"/> — нечего).</summary>
@@ -79,6 +88,10 @@ public sealed class MarketHost : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly List<Task> _starting = [];
     private readonly string _userAgent;
+    private readonly SemaphoreSlim _catalogGate = new(1, 1);
+    private MarketCatalog? _catalog;
+    private Task _catalogLoop = Task.CompletedTask;
+    private StorageSnapshot _storage = new(null, "каталог хранилища: первая проверка через 2 минуты после запуска записи", false, null);
 
     /// <param name="version">Версия программы для заголовка User-Agent запросов к биржам (например <c>0.4.12</c>).</param>
     public MarketHost(string dataRoot, string logsDirectory, string version)
@@ -101,12 +114,116 @@ public sealed class MarketHost : IAsyncDisposable
 
     public long NowUs => _clock.NowUs();
 
+    /// <summary>Каталог хранилища для окна: итог последней проверки и что идёт сейчас.</summary>
+    public StorageSnapshot Storage => Volatile.Read(ref _storage);
+
+    /// <summary>Обычная проверка каталога: через 2 минуты после запуска, потом раз в 10 минут (план 4А.6).</summary>
+    public static readonly TimeSpan CatalogFirstCheck = TimeSpan.FromMinutes(2);
+
+    public static readonly TimeSpan CatalogInterval = TimeSpan.FromMinutes(10);
+
     public void Start()
     {
         foreach (var venue in Venues)
         {
             _starting.Add(Task.Run(() => StartVenueAsync(venue)));
             _starting.Add(Task.Run(() => RebuildAsync(venue)));
+        }
+
+        _catalogLoop = Task.Run(CatalogAsync);
+    }
+
+    /// <summary>
+    /// Каталог <c>data\market.db</c> (<see cref="MarketCatalog"/>): обычная проверка читает только новое; запись не
+    /// прерывает и рыночные файлы не меняет. Сбой — видимая строка в «Диагностике», а не упавшая задача.
+    /// </summary>
+    private async Task CatalogAsync()
+    {
+        var wait = CatalogFirstCheck;
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(wait, _stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                await RefreshCatalogAsync(full: false, progress: null, _stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // Уже показано в строке каталога (RefreshCatalogAsync); следующая проверка — по расписанию.
+            }
+
+            wait = CatalogInterval;
+        }
+    }
+
+    /// <summary>
+    /// Проверка каталога: обычная или полная («Проверить хранилище»: CRC всех блоков, SHA-256 всех закрытых дней).
+    /// Проверки идут по одной и не одновременно с переносом пересборки (открытый на чтение файл мешает его замене в
+    /// Windows). Остановка записи прерывает проверку на ближайшем блоке.
+    /// </summary>
+    public async Task<CatalogRefresh> RefreshCatalogAsync(bool full, IProgress<string>? progress, CancellationToken cancel)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancel, _stop.Token);
+        cancel = linked.Token;
+        if (_catalogGate.CurrentCount == 0)
+        {
+            const string Waiting = "ждёт окончания пересборки из журнала или другой проверки…";
+            Volatile.Write(ref _storage, Storage with { Status = Waiting });
+            progress?.Report(Waiting);
+        }
+
+        await _catalogGate.WaitAsync(cancel).ConfigureAwait(false);
+        var previous = Storage;
+        try
+        {
+            Volatile.Write(ref _storage, previous with { Running = true, Status = full ? "полная проверка хранилища…" : "проверка каталога…" });
+            var report = new InlineProgress(message =>
+            {
+                Volatile.Write(ref _storage, Storage with { Status = message });
+                progress?.Report(message);
+            });
+            var result = await Task.Run(() =>
+            {
+                foreach (var venue in Venues)
+                {
+                    var problem = RecordSpecHistory(venue);
+                    if (problem.Length > 0) report.Report(problem.TrimStart(' ', '·'));
+                }
+
+                _catalog ??= MarketCatalog.Open(_dataRoot);
+                return _catalog.Refresh(full, report, cancel);
+            }, cancel).ConfigureAwait(false);
+            Volatile.Write(ref _storage, new StorageSnapshot(result.Summary, StorageText.Result(result), false, _catalog?.Recovered));
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            Volatile.Write(ref _storage, previous with { Running = false });
+            throw;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // Каталог открывается заново при следующей проверке (если он испорчен — откладывается и собирается заново).
+            _catalog?.Dispose();
+            _catalog = null;
+            Volatile.Write(ref _storage, previous with { Running = false, Status = (full ? "полная проверка хранилища не удалась: " : "проверка каталога не удалась: ") + exception.Message });
+            throw;
+        }
+        finally
+        {
+            _catalogGate.Release();
         }
     }
 
@@ -154,8 +271,19 @@ public sealed class MarketHost : IAsyncDisposable
             }
 
             var days = string.Join(", ", plan.Select(p => p.Day.ToString("dd.MM", CultureInfo.InvariantCulture) + (p.BeforeRecvUs is null ? string.Empty : " (часть)")));
-            venue.Rebuild = $"пересборка из журнала: {days}…";
-            var result = await Task.Run(() => JournalRebuild.RebuildAsync(_dataRoot, spec, plan, venue.Store, new InlineProgress(m => venue.Rebuild = m), _stop.Token)).ConfigureAwait(false);
+            venue.Rebuild = $"пересборка из журнала: {days} (ждёт проверки каталога)…";
+            RebuildResult result;
+            await _catalogGate.WaitAsync(_stop.Token).ConfigureAwait(false);
+            try
+            {
+                venue.Rebuild = $"пересборка из журнала: {days}…";
+                result = await Task.Run(() => JournalRebuild.RebuildAsync(_dataRoot, spec, plan, venue.Store, new InlineProgress(m => venue.Rebuild = m), _stop.Token)).ConfigureAwait(false);
+            }
+            finally
+            {
+                _catalogGate.Release();
+            }
+
             venue.Rebuild = (result.Problems.Count > 0 ? "пересборка из журнала: " : "пересобрано из журнала: ")
                             + $"{days}, записей журнала {result.Records.ToString("N0", CultureInfo.GetCultureInfo("ru-RU"))}, сессий {result.Sessions}"
                             + (result.Problems.Count > 0 ? " · ПРОБЛЕМЫ: " + string.Join("; ", result.Problems) : string.Empty)
@@ -178,6 +306,25 @@ public sealed class MarketHost : IAsyncDisposable
         public void Report(string value) => report(value);
     }
 
+    /// <summary>
+    /// История версий спецификации (<see cref="SpecHistory"/>): прежняя из кэша и текущая версия сессии. Повторяется при
+    /// каждой проверке каталога (дописывается только новое), так что сбой записи истории не теряет версию. Пусто —
+    /// записано; иначе — что не вышло (запись рынка идёт дальше).
+    /// </summary>
+    private string RecordSpecHistory(MarketVenue venue)
+    {
+        try
+        {
+            if (venue.CachedSpec is { } cached) SpecHistory.Append(_dataRoot, cached);
+            if (venue.Session?.Spec is { } current) SpecHistory.Append(_dataRoot, current);
+            return string.Empty;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return $" · история версий спецификации {venue.Id.Symbol} не записана: {exception.Message}";
+        }
+    }
+
     private async Task StartVenueAsync(MarketVenue venue)
     {
         var context = new LiveContext
@@ -190,6 +337,9 @@ public sealed class MarketHost : IAsyncDisposable
         };
         try
         {
+            // Прежняя версия — в историю до загрузки справочника: загрузка может заменить кэш новой версией.
+            venue.CachedSpec = InstrumentLoader.ReadCache(_dataRoot, venue.Id);
+            _ = RecordSpecHistory(venue); // сбой виден ниже: вторая попытка вернёт ту же причину
             var session = await VenueSession.StartAsync(
                 venue.Id,
                 context,
@@ -197,8 +347,8 @@ public sealed class MarketHost : IAsyncDisposable
                 new FanOutSink(_quality, venue.Store),
                 message => venue.Startup = message,
                 _stop.Token).ConfigureAwait(false);
-            venue.Startup = $"спецификация: {session.SpecSource}";
             venue.Session = session;
+            venue.Startup = $"спецификация: {session.SpecSource}" + RecordSpecHistory(venue);
         }
         catch (OperationCanceledException)
         {
@@ -286,6 +436,24 @@ public sealed class MarketHost : IAsyncDisposable
         }
 
         await _quality.DisposeAsync().ConfigureAwait(false);
+
+        // Каталог — после того, как журнал и хранилище дописаны: проверка видит отмену на ближайшем блоке, но ждать её
+        // перед сбросом рыночных данных нельзя (окно остановки — 10 с).
+        try
+        {
+            await _catalogLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is TimeoutException or OperationCanceledException)
+        {
+        }
+
+        if (await _catalogGate.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false))
+        {
+            _catalog?.Dispose();
+            _catalog = null;
+            _catalogGate.Release();
+        }
+
         _rest.Dispose();
         _stop.Dispose();
     }

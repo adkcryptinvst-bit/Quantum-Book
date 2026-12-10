@@ -1,6 +1,7 @@
 using System.Globalization;
 using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Pipeline;
+using QuantumBook.Storage.Catalog;
 
 namespace QuantumBook.Recorder;
 
@@ -52,6 +53,7 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
             RecorderOp.CheckCompleteness => CheckCompleteness(request.Day),
             RecorderOp.Restart => Restart(request.Exe),
             RecorderOp.Stop => Stop(),
+            RecorderOp.CheckStorage => StartJob("Проверяю хранилище полностью…", CheckStorageAsync),
             _ => RecorderResponse.Fail($"неизвестный запрос {request.Op}"),
         };
     }
@@ -133,8 +135,9 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
             {
                 result = "задача прервана: запись останавливается";
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or HttpRequestException)
+            catch (Exception exception) when (exception is not OutOfMemoryException)
             {
+                // Любой сбой — итог задачи в окне; иначе задача навсегда осталась бы «идёт» и кнопки не ожили бы.
                 result = "задача не удалась: " + exception.Message;
             }
 
@@ -175,6 +178,12 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
         return string.Join("\n", lines);
     }
 
+    private async Task<string> CheckStorageAsync(IProgress<string> progress, CancellationToken cancel)
+    {
+        var result = await _host.RefreshCatalogAsync(full: true, new Progress<string>(m => progress.Report("Проверка хранилища: " + m)), cancel).ConfigureAwait(false);
+        return StorageText.Report(result, _host.Storage.Recovered);
+    }
+
     public void Dispose()
     {
         _cancel.Cancel();
@@ -190,6 +199,57 @@ public static class RecorderText
     public static string Number(long value) => value.ToString("N0", Russian);
 
     public static string Percent(double value) => value.ToString("0.000", Russian);
+}
+
+/// <summary>Итоги проверок каталога хранилища.</summary>
+public static class StorageText
+{
+    private const int ShownProblems = 10;
+
+    public static string Gigabytes(long bytes) => (bytes / 1024d / 1024d / 1024d).ToString(bytes < 10L * 1024 * 1024 * 1024 ? "0.0" : "0", RecorderText.Russian);
+
+    public static string Took(TimeSpan took) => took.TotalMinutes >= 1
+        ? $"{(int)took.TotalMinutes} мин {took.Seconds} с"
+        : $"{Math.Max(1, (int)Math.Round(took.TotalSeconds))} с";
+
+    /// <summary>Строка для «Диагностики»: чем кончилась последняя проверка.</summary>
+    public static string Result(CatalogRefresh result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        return (result.Full ? "полная проверка" : "проверка")
+               + $": файлов рынка {RecorderText.Number(result.Files)}, прочитано {RecorderText.Number(result.Scanned)}, SHA-256 {RecorderText.Number(result.Hashed)}"
+               + (result.Removed > 0 ? $", ушло из каталога {RecorderText.Number(result.Removed)}" : string.Empty)
+               + $", за {Took(result.Took)}"
+               + (result.Problems.Count > 0 ? $" · ПРОБЛЕМ {result.Problems.Count}: {result.Problems[0]}" + (result.Problems.Count > 1 ? " …" : string.Empty) : " · проблем нет");
+    }
+
+    /// <summary>Итог «Проверить хранилище» для окна задач.</summary>
+    public static string Report(CatalogRefresh result, string? recovered)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        var s = result.Summary;
+        var days = s.FirstDay is { } first && s.LastDay is { } last
+            ? $", дней {RecorderText.Number(s.Days)} ({first:dd.MM.yyyy}–{last:dd.MM.yyyy})"
+            : ", дней с данными пока нет";
+        var lines = new List<string>
+        {
+            $"Хранилище проверено полностью за {Took(result.Took)}: файлов рынка {RecorderText.Number(result.Files)}{days}, папка данных {Gigabytes(s.TotalBytes)} ГБ; SHA-256 посчитан у {RecorderText.Number(result.Hashed)} файлов закрытых дней.",
+            $"Пропусков в отметках качества: {RecorderText.Number(s.Gaps)}.",
+        };
+        if (recovered is not null) lines.Add("Каталог: " + recovered + ".");
+        if (result.Problems.Count == 0)
+        {
+            lines.Add("Проблем нет.");
+        }
+        else
+        {
+            lines.Add($"ПРОБЛЕМЫ ({result.Problems.Count}):");
+            lines.AddRange(result.Problems.Take(ShownProblems));
+            if (result.Problems.Count > ShownProblems) lines.Add($"… и ещё {result.Problems.Count - ShownProblems}");
+        }
+
+        return string.Join("\n", lines);
+    }
 }
 
 /// <summary>Снимок состояния записи из <see cref="MarketHost"/> (только чтение готовых кадров актора).</summary>
@@ -218,6 +278,7 @@ public static class SnapshotBuilder
             Job = job,
             JobRunning = jobRunning,
             Venues = [.. host.Venues.Select(Venue)],
+            Storage = host.Storage,
         };
     }
 

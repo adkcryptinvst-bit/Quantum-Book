@@ -27,13 +27,19 @@ public sealed record JournalScan(
 public static class RawJournalReader
 {
     /// <summary>Проверяет заголовки и CRC всех блоков, не распаковывая данных.</summary>
-    public static JournalScan Scan(string path)
+    public static JournalScan Scan(string path) => Scan(path, null);
+
+    /// <summary>
+    /// Проверка с продолжением: <paramref name="resume"/> — прошлый итог того же файла; проверяются только блоки после
+    /// его конца. Если там не начало целого блока (файл заменён или укорочен) — весь файл заново.
+    /// </summary>
+    public static JournalScan Scan(string path, JournalScan? resume, CancellationToken cancel = default)
     {
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        return Scan(file, path);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
+        return Scan(file, path, resume, cancel);
     }
 
-    internal static JournalScan Scan(Stream file, string path)
+    internal static JournalScan Scan(Stream file, string path, JournalScan? resume = null, CancellationToken cancel = default)
     {
         var length = file.Length;
         var start = new byte[Math.Min(length, 4096)];
@@ -41,18 +47,33 @@ public static class RawJournalReader
         var headerLength = RawJournalFormat.ReadFileHeader(start, out var id, out var day);
         if (headerLength < 0) return new JournalScan(path, default, default, 0, 0, 0, length, null, null, "не файл журнала или неизвестная версия");
 
-        var blocks = 0;
-        long records = 0;
-        long? first = null, last = null;
-        var position = (long)headerLength;
+        var fresh = new JournalScan(path, id, day, 0, 0, headerLength, length, null, null, null);
+        var from = resume is { Blocks: > 0 } r && r.Instrument == id && r.Day == day && r.ValidLength > headerLength && r.ValidLength <= length ? r : fresh;
+        var scan = Continue(file, path, length, from, cancel);
+        if (from != fresh && scan.ValidLength == from.ValidLength && scan.Problem is { } problem && !Segments.SegmentReader.IsUnfinished(problem))
+        {
+            scan = Continue(file, path, length, fresh, cancel);
+        }
+
+        return scan;
+    }
+
+    private static JournalScan Continue(Stream file, string path, long length, JournalScan from, CancellationToken cancel)
+    {
+        var blocks = from.Blocks;
+        var records = from.Records;
+        var first = from.FirstTimeUs;
+        var last = from.LastTimeUs;
+        var position = from.ValidLength;
         string? problem = null;
         var header = new byte[RawJournalFormat.BlockHeaderSize];
         byte[] data = [];
         while (position < length)
         {
+            cancel.ThrowIfCancellationRequested();
             if (length - position < RawJournalFormat.BlockHeaderSize)
             {
-                problem = "незаконченный заголовок блока";
+                problem = Segments.SegmentReader.UnfinishedHeader;
                 break;
             }
 
@@ -66,7 +87,7 @@ public static class RawJournalReader
 
             if (length - position - RawJournalFormat.BlockHeaderSize < block.CompressedLength)
             {
-                problem = "незаконченный блок";
+                problem = Segments.SegmentReader.UnfinishedBlock;
                 break;
             }
 
@@ -85,7 +106,7 @@ public static class RawJournalReader
             position += RawJournalFormat.BlockHeaderSize + block.CompressedLength;
         }
 
-        return new JournalScan(path, id, day, blocks, records, position, length, first, last, problem);
+        return new JournalScan(path, from.Instrument, from.Day, blocks, records, position, length, first, last, problem);
     }
 
     /// <summary>

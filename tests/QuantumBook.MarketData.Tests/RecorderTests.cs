@@ -3,6 +3,7 @@ using QuantumBook.Exchanges.Live;
 using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Pipeline;
 using QuantumBook.Recorder;
+using QuantumBook.Storage.Catalog;
 using QuantumBook.Storage.RawJournal;
 using QuantumBook.Storage.Segments;
 
@@ -59,6 +60,21 @@ public sealed class RecorderTests
                 new MarketStoreStatus(1_200, 3, 45_000, 0, 0, 3, null, "trade-agg.qbt: отрезан хвост 7 байт")),
             new VenueSnapshot("Bybit", "bybit:linear_perp:BTCUSDT", "BTCUSDT", "загрузка спецификации инструмента…", new RawJournalStatus(null, 0, 0, 0, 0, 0, null, null, 0), null),
         ],
+        Storage = new StorageSnapshot(
+            new CatalogSummary(
+                236_045_000,
+                [new CatalogUsage(CatalogCategory.Trades, 4, 45_000), new CatalogUsage(CatalogCategory.History, 1_790, 236_000_000)],
+                46,
+                8,
+                new DateOnly(2026, 12, 1),
+                new DateOnly(2026, 12, 9),
+                1,
+                2,
+                new DateTime(2026, 12, 9, 21, 0, 0, DateTimeKind.Utc),
+                null),
+            "проверка: файлов рынка 46",
+            false,
+            null),
     };
 
     [Fact]
@@ -207,6 +223,57 @@ public sealed class RecorderTests
         finally
         {
             Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Итог_проверки_хранилища_показывает_проблемы_и_не_больше_десяти()
+    {
+        var summary = new CatalogSummary(5L << 30, [], 46, 8, new DateOnly(2026, 12, 1), new DateOnly(2026, 12, 9), 12, 3, DateTime.UtcNow, DateTime.UtcNow);
+        var problems = Enumerable.Range(1, 12).Select(i => $"binance/linear_perp/BTCUSDT/2026/12/0{i % 9 + 1}/trade-agg.qbt: CRC блока не совпадает").ToList();
+        var text = StorageText.Report(new CatalogRefresh(true, 46, 46, 40, 0, problems, TimeSpan.FromSeconds(83), summary), recovered: null);
+
+        Assert.StartsWith("Хранилище проверено полностью за 1 мин 23 с: файлов рынка 46, дней 8 (01.12.2026–09.12.2026), папка данных 5,0 ГБ", text, StringComparison.Ordinal);
+        Assert.Contains("ПРОБЛЕМЫ (12):", text, StringComparison.Ordinal);
+        Assert.Equal(10, text.Split('\n').Count(l => l.Contains("CRC", StringComparison.Ordinal)));
+        Assert.EndsWith("… и ещё 2", text, StringComparison.Ordinal);
+        Assert.Contains("Проблем нет.", StorageText.Report(new CatalogRefresh(true, 0, 0, 0, 0, [], TimeSpan.FromSeconds(0.2), summary with { FirstDay = null, LastDay = null }), null), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Проверка_каталога_видна_в_снимке_записи_и_сбой_тоже()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "qb-host-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var data = Path.Combine(root, "data");
+            await using (var host = new MarketHost(data, Path.Combine(root, "logs"), "test"))
+            {
+                Assert.Null(host.Storage.Summary);
+                Assert.Contains("через 2 минуты", host.Storage.Status, StringComparison.Ordinal);
+
+                // Каталог не открывается (на месте market.db — папка): строка каталога говорит об этом, задача не падает.
+                var blocker = Path.Combine(data, "market.db");
+                Directory.CreateDirectory(blocker);
+                await Assert.ThrowsAsync<IOException>(() => host.RefreshCatalogAsync(full: false, progress: null, TestContext.Current.CancellationToken));
+                Assert.StartsWith("проверка каталога не удалась: ", host.Storage.Status, StringComparison.Ordinal);
+                Assert.False(host.Storage.Running);
+
+                // Следующая проверка открывает каталог заново.
+                Directory.Delete(blocker);
+                var result = await host.RefreshCatalogAsync(full: true, progress: null, TestContext.Current.CancellationToken);
+                Assert.True(result.Full);
+                Assert.False(host.Storage.Running);
+                Assert.NotNull(host.Storage.Summary?.FullCheckUtc);
+                Assert.StartsWith("полная проверка: файлов рынка 0", host.Storage.Status, StringComparison.Ordinal);
+                Assert.Same(host.Storage, SnapshotBuilder.Build(host, new RecorderIdentity("dev", 0, "x", 1, 0), true, true, null, false).Storage);
+            }
+
+            Assert.True(File.Exists(Path.Combine(root, "data", "market.db")));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
 
