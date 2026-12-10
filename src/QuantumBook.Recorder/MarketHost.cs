@@ -23,6 +23,7 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
     private VenueSession? _session;
     private string? _startup = "загрузка спецификации инструмента…";
     private string? _rebuild;
+    private InstrumentSpec? _cachedSpec;
 
     public InstrumentId Id { get; } = id;
     public RawJournalWriter Journal { get; } = journal;
@@ -41,6 +42,13 @@ public sealed class MarketVenue(InstrumentId id, RawJournalWriter journal, Marke
     {
         get => Volatile.Read(ref _startup);
         set => Volatile.Write(ref _startup, value);
+    }
+
+    /// <summary>Спецификация из кэша до запуска сессии: прежняя версия для истории версий (<see cref="SpecHistory"/>).</summary>
+    public InstrumentSpec? CachedSpec
+    {
+        get => Volatile.Read(ref _cachedSpec);
+        set => Volatile.Write(ref _cachedSpec, value);
     }
 
     /// <summary>Пересборка прошлых дней из журнала: что идёт или чем кончилась (<see langword="null"/> — нечего).</summary>
@@ -169,6 +177,13 @@ public sealed class MarketHost : IAsyncDisposable
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancel, _stop.Token);
         cancel = linked.Token;
+        if (_catalogGate.CurrentCount == 0)
+        {
+            const string Waiting = "ждёт окончания пересборки из журнала или другой проверки…";
+            Volatile.Write(ref _storage, Storage with { Status = Waiting });
+            progress?.Report(Waiting);
+        }
+
         await _catalogGate.WaitAsync(cancel).ConfigureAwait(false);
         var previous = Storage;
         try
@@ -181,6 +196,12 @@ public sealed class MarketHost : IAsyncDisposable
             });
             var result = await Task.Run(() =>
             {
+                foreach (var venue in Venues)
+                {
+                    var problem = RecordSpecHistory(venue);
+                    if (problem.Length > 0) report.Report(problem.TrimStart(' ', '·'));
+                }
+
                 _catalog ??= MarketCatalog.Open(_dataRoot);
                 return _catalog.Refresh(full, report, cancel);
             }, cancel).ConfigureAwait(false);
@@ -286,20 +307,21 @@ public sealed class MarketHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// История версий спецификации (<see cref="SpecHistory"/>): прежняя из кэша (если сессия получила новую) и текущая.
-    /// Пусто — записано; иначе — что не вышло (запись рынка идёт дальше).
+    /// История версий спецификации (<see cref="SpecHistory"/>): прежняя из кэша и текущая версия сессии. Повторяется при
+    /// каждой проверке каталога (дописывается только новое), так что сбой записи истории не теряет версию. Пусто —
+    /// записано; иначе — что не вышло (запись рынка идёт дальше).
     /// </summary>
-    private string RecordSpecHistory(InstrumentId id, InstrumentSpec? cached, InstrumentSpec current)
+    private string RecordSpecHistory(MarketVenue venue)
     {
         try
         {
-            if (cached is not null) SpecHistory.Append(_dataRoot, cached);
-            SpecHistory.Append(_dataRoot, current);
+            if (venue.CachedSpec is { } cached) SpecHistory.Append(_dataRoot, cached);
+            if (venue.Session?.Spec is { } current) SpecHistory.Append(_dataRoot, current);
             return string.Empty;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return $" · история версий спецификации {id.Symbol} не записана: {exception.Message}";
+            return $" · история версий спецификации {venue.Id.Symbol} не записана: {exception.Message}";
         }
     }
 
@@ -313,9 +335,11 @@ public sealed class MarketHost : IAsyncDisposable
             Rest = _rest,
             Journal = venue.Journal,
         };
-        var cached = InstrumentLoader.ReadCache(_dataRoot, venue.Id);
         try
         {
+            // Прежняя версия — в историю до загрузки справочника: загрузка может заменить кэш новой версией.
+            venue.CachedSpec = InstrumentLoader.ReadCache(_dataRoot, venue.Id);
+            _ = RecordSpecHistory(venue); // сбой виден ниже: вторая попытка вернёт ту же причину
             var session = await VenueSession.StartAsync(
                 venue.Id,
                 context,
@@ -323,8 +347,8 @@ public sealed class MarketHost : IAsyncDisposable
                 new FanOutSink(_quality, venue.Store),
                 message => venue.Startup = message,
                 _stop.Token).ConfigureAwait(false);
-            venue.Startup = $"спецификация: {session.SpecSource}" + RecordSpecHistory(venue.Id, cached, session.Spec);
             venue.Session = session;
+            venue.Startup = $"спецификация: {session.SpecSource}" + RecordSpecHistory(venue);
         }
         catch (OperationCanceledException)
         {

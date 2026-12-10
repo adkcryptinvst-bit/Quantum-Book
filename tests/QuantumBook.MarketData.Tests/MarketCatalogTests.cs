@@ -236,31 +236,56 @@ public sealed class MarketCatalogTests : IDisposable
         catalog.Refresh(false, cancel: TestContext.Current.CancellationToken);
         var hashed = catalog.Files().Single().Sha256;
 
-        // Поздняя запись дописана (догрузка после обрыва): закрытый день вырос — новый образец SHA-256, проблемы нет.
+        // Поздняя запись дописана (догрузка, пересборка): файл «свежий» — ждём; остыл — новый образец, проблем нет.
         using (var appender = SegmentAppender.Open(path, SegmentKind.Trades, Btc, Day, "agg", 3))
         {
             appender.Add(Us(Day, 4), 0, (_, buffer) => buffer.Write([(byte)3]));
             appender.CloseBlock();
         }
 
-        File.SetLastWriteTimeUtc(path, Old.AddHours(1));
+        File.SetLastWriteTimeUtc(path, clock.Now.UtcDateTime.AddMinutes(-3));
         Assert.Empty(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems);
+        Assert.Equal(hashed, catalog.Files().Single().Sha256);
+        clock.Now = clock.Now.AddMinutes(10);
+        var cooled = catalog.Refresh(false, cancel: TestContext.Current.CancellationToken);
+        Assert.Equal((1, 0), (cooled.Hashed, cooled.Problems.Count));
         var grown = catalog.Files().Single();
         Assert.NotEqual(hashed, grown.Sha256);
+        Assert.Equal(grown.Bytes, grown.ShaBytes);
+        Assert.Empty(catalog.Refresh(true, cancel: TestContext.Current.CancellationToken).Problems);
 
-        // Файл укоротили — сразу проблема, даже пока он «свежий»; образец остаётся прежним.
+        // Файл укоротили — проблема сразу, пока он «свежий», и после того, как остыл; образец остаётся прежним.
         using (var cut = new FileStream(path, FileMode.Open, FileAccess.Write))
         {
             cut.SetLength(grown.Bytes - 20);
         }
 
-        var problem = Assert.Single(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems);
-        Assert.Contains("стал короче", problem, StringComparison.Ordinal);
+        File.SetLastWriteTimeUtc(path, clock.Now.UtcDateTime.AddMinutes(-1));
+        Assert.Contains("стал короче", Assert.Single(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems), StringComparison.Ordinal);
+        clock.Now = clock.Now.AddMinutes(15);
+        Assert.Contains("стал короче", Assert.Single(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems), StringComparison.Ordinal);
+        Assert.Equal(1, catalog.Summary.Problems);
+        Assert.Contains("стал короче", Assert.Single(catalog.Refresh(true, cancel: TestContext.Current.CancellationToken).Problems), StringComparison.Ordinal);
         Assert.Equal(grown.Sha256, catalog.Files().Single().Sha256);
+    }
 
-        // И после того, как он «остыл», полная проверка его не прощает.
-        File.SetLastWriteTimeUtc(path, Old.AddHours(2));
-        Assert.Contains("SHA-256", Assert.Single(catalog.Refresh(true, cancel: TestContext.Current.CancellationToken).Problems), StringComparison.Ordinal);
+    [Fact]
+    public void Подмена_того_же_размера_видна_когда_файл_остынет()
+    {
+        var path = Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 1), Us(Day, 2)]);
+        Age(Old);
+        var clock = new Clock(DayStart.AddDays(2));
+        using var catalog = MarketCatalog.Open(_root, clock);
+        catalog.Refresh(false, cancel: TestContext.Current.CancellationToken);
+
+        File.Delete(path);
+        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 3), Us(Day, 4)]);
+        File.SetLastWriteTimeUtc(path, clock.Now.UtcDateTime.AddMinutes(-2));
+        Assert.Empty(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems); // «свежий» — ещё не сверяем
+        clock.Now = clock.Now.AddMinutes(10);
+        Assert.Contains("SHA-256 не совпал", Assert.Single(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems), StringComparison.Ordinal);
+        clock.Now = clock.Now.AddMinutes(10);
+        Assert.Single(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems); // и дальше видна
     }
 
     [Fact]
@@ -288,15 +313,36 @@ public sealed class MarketCatalogTests : IDisposable
         Assert.Equal(Rel(_root, trades), catalog.Files().Single(f => f.Kind == CatalogKind.Trades).Path);
     }
 
-    [Fact]
-    public void Остановка_прерывает_проверку_большого_файла()
+    private sealed class CancelOn(string prefix, CancellationTokenSource source) : IProgress<string>
     {
-        var path = Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 1)], [Us(Day, 2)], [Us(Day, 3)]);
+        public void Report(string value)
+        {
+            if (value.StartsWith(prefix, StringComparison.Ordinal)) source.Cancel();
+        }
+    }
+
+    [Fact]
+    public void Остановка_прерывает_проверку_и_SHA_256_посреди_файла()
+    {
+        var noise = new byte[3 << 20];
+        new Random(3).NextBytes(noise);
+        Blocks([(Us(Day, 1), noise)], [(Us(Day, 2), [1])]);
+        Age(Old);
+        using (var catalog = MarketCatalog.Open(_root, new Clock(DayStart.AddDays(2))))
+        {
+            using var onScan = new CancellationTokenSource();
+            Assert.Throws<OperationCanceledException>(() => catalog.Refresh(true, new CancelOn("проверяю", onScan), onScan.Token));
+            Assert.Empty(catalog.Files());
+
+            using var onHash = new CancellationTokenSource();
+            Assert.Throws<OperationCanceledException>(() => catalog.Refresh(true, new CancelOn("считаю SHA-256", onHash), onHash.Token));
+            Assert.Empty(catalog.Files()); // недопроверенный файл не попадает в каталог
+            Assert.Single(catalog.Refresh(true, cancel: TestContext.Current.CancellationToken) is { Problems.Count: 0 } ? catalog.Files() : []);
+        }
+
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
-        Assert.Throws<OperationCanceledException>(() => SegmentReader.Scan(path, null, cancelled.Token));
-        using var catalog = MarketCatalog.Open(_root, new Clock(DayStart.AddHours(12)));
-        Assert.Throws<OperationCanceledException>(() => catalog.Refresh(true, cancel: cancelled.Token));
+        Assert.Throws<OperationCanceledException>(() => SegmentReader.Scan(SegmentFormat.FilePath(_root, Btc, Day, SegmentKind.Trades, "agg"), null, cancelled.Token));
     }
 
     [Fact]
@@ -448,7 +494,7 @@ public sealed class MarketCatalogTests : IDisposable
         {
             connection.Open();
             using var command = connection.CreateCommand();
-            command.CommandText = "PRAGMA user_version=2;";
+            command.CommandText = "PRAGMA user_version=99;";
             command.ExecuteNonQuery();
         }
 
