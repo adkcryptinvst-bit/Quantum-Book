@@ -150,13 +150,15 @@ public sealed class DataWindowViewTests : IDisposable
     private static CatalogFile Recorded(CatalogKind kind, string path, string variant, long firstUs, long lastUs, bool holesKnown = true)
         => new(path, kind, Btc, Day, variant, CatalogSource.Recorded, Gb, Now, 1, 100, Gb, firstUs, lastUs, null, true, "sha", Now, null, HolesKnown: holesKnown);
 
-    private static DataCalendar.Facts Facts(params CatalogFile[] files) => new()
+    private static DataCalendar.Facts Facts(params CatalogFile[] files) => Facts(files, []);
+
+    private static DataCalendar.Facts Facts(IReadOnlyList<CatalogFile> files, IReadOnlyList<CompletenessMark> completeness) => new()
     {
         Instrument = Btc,
         Files = files,
         Holes = new Dictionary<string, IReadOnlyList<DataHole>>(),
         Marks = [],
-        Completeness = [],
+        Completeness = completeness,
         Removed = [],
     };
 
@@ -177,13 +179,32 @@ public sealed class DataWindowViewTests : IDisposable
         Assert.Equal([StripKind.Recorded], DataWindowText.Strip(known, Now, Now).Select(p => p.Kind));
         Assert.Equal(["пропусков нет: весь день — наша запись"], DataWindowText.Spans(known));
 
-        // Сырой журнал: полоса — от первой до последней записи, а не весь день.
+        // Сырой журнал: полоса — от первой до последней записи, а не весь день; журнал не весь день — не «полный».
         var raw = Recorded(CatalogKind.Journal, "raw/binance/linear_perp/BTCUSDT/2026-12-02.qbj", string.Empty, Start + (3600 * S), Start + (7200 * S));
         var journal = DataCalendar.Evaluate(Facts(raw), DataKind.Journal, string.Empty, Day, Now, Now);
-        Assert.Equal(DayState.Full, journal.Cell.State);
-        var part = Assert.Single(DataWindowText.Strip(journal, Now, Now));
-        Assert.Equal((StripKind.Recorded, 1d / 24, 2d / 24), (part.Kind, part.From, part.To));
-        Assert.Equal(["записи журнала 01:00:00–02:00:00 (дыры внутри сырого журнала не считаются)"], DataWindowText.Spans(journal));
+        Assert.Equal((DayState.Partial, 23 * 3600 * S), (journal.Cell.State, journal.Cell.MissingUs));
+        var parts = DataWindowText.Strip(journal, Now, Now);
+        Assert.Equal([StripKind.Recorded, StripKind.Missing, StripKind.Missing], parts.Select(p => p.Kind));
+        Assert.Equal((1d / 24, 2d / 24), (parts[0].From, parts[0].To));
+        Assert.Equal(
+            [
+                "записи журнала 01:00:00–02:00:00 (дыры внутри сырого журнала не считаются)",
+                "00:00:00–01:00:00 · 1 ч 0 мин · пропуск: журнал начался в 01:00:00",
+                "02:00:00–24:00:00 · 22 ч 0 мин · пропуск: журнал кончился в 02:00:00",
+            ],
+            DataWindowText.Spans(journal));
+
+        // Журнал от начала до конца дня (края до минуты) — «полный».
+        var whole = DataCalendar.Evaluate(Facts(raw with { FirstTimeUs = Start + (10 * S), LastTimeUs = Start + (86_370 * S) }), DataKind.Journal, string.Empty, Day, Now, Now);
+        Assert.Equal(DayState.Full, whole.Cell.State);
+        Assert.Equal(["записи журнала 00:00:10–23:59:30 (дыры внутри сырого журнала не считаются)"], DataWindowText.Spans(whole));
+
+        // Сделки, сверенные с архивом по тому же размеру файла, проверены сверкой: их время — запись, даже если дыры не посчитаны.
+        var trades = Recorded(CatalogKind.Trades, "binance/linear_perp/BTCUSDT/2026/12/02/trade-agg.qbt", "agg", Start, Start + (86_400 * S) - 1, holesKnown: false);
+        var mark = new CompletenessMark { AtUtc = Now, Day = Day, Variant = "agg", Archive = "a.zip", ArchiveTrades = 10, Matched = 10, RecordedBytes = trades.Bytes };
+        var verified = DataCalendar.Evaluate(Facts([trades], [mark]), DataKind.Trades, "agg", Day, Now, Now);
+        Assert.Equal(DayState.Full, verified.Cell.State);
+        Assert.Equal([StripKind.Recorded], DataWindowText.Strip(verified, Now, Now).Select(p => p.Kind));
     }
 
     [Fact]
@@ -328,29 +349,46 @@ public sealed class DataWindowViewTests : IDisposable
     }
 
     [Fact]
-    public void Пока_действует_новый_бюджет_из_окна_удаляется_только_подтверждённое()
+    public void Пока_новый_бюджет_из_окна_не_применён_удаляется_только_подтверждённое()
     {
         var day = new DateOnly(2026, 11, 1);
         var journal = new BudgetItem("raw/binance/linear_perp/BTCUSDT/2026-11-01.qbj", CatalogCategory.Journal, Btc, day, Gb, null);
         var diff = new BudgetItem("binance/linear_perp/BTCUSDT/2026/11/01/book-diff.qbb", CatalogCategory.Book, Btc, day, Gb, null);
         var depth = diff with { Path = "binance/linear_perp/BTCUSDT/2026/11/01/book-depth.qbb" };
         var plan = new BudgetPlan(100 * Gb, 100 * Gb, null, BudgetLevel.Critical, false, [journal, diff, depth], []);
-        var until = Now.AddMinutes(30);
 
         // Подтверждены журнал и один файл стакана: день стакана удаляется целиком или никак — остаётся только журнал.
-        var guard = new MarketHost.BudgetGuard(100 * Gb, new HashSet<string> { journal.Path, diff.Path }, until);
-        var (allowed, held) = MarketHost.Guarded(plan, guard, Now);
+        var guard = new BudgetGuard(100 * Gb, new HashSet<string> { journal.Path, diff.Path }, Now);
+        var (allowed, held) = MarketHost.Guarded(plan, guard);
         Assert.Equal([journal], allowed.Remove);
-        Assert.Contains("удаляется только подтверждённое; ещё файлов 2 (2,0 ГБ)", held, StringComparison.Ordinal);
+        Assert.Contains("удаляется только показанное в окне; ещё файлов 2 (2,0 ГБ) не показаны", held, StringComparison.Ordinal);
 
-        // Без подтверждения (старое окно) — ничего; подтверждено всё — план как есть.
-        Assert.Empty(MarketHost.Guarded(plan, guard with { Paths = new HashSet<string>() }, Now).Plan.Remove);
-        Assert.Equal((plan, null), MarketHost.Guarded(plan, guard with { Paths = new HashSet<string> { journal.Path, diff.Path, depth.Path } }, Now));
+        // Без подтверждения (окно старой версии) — ничего; подтверждено всё — план как есть; подтверждения нет — обычные правила.
+        Assert.Empty(MarketHost.Guarded(plan, guard with { Paths = new HashSet<string>() }).Plan.Remove);
+        Assert.Equal((plan, null), MarketHost.Guarded(plan, guard with { Paths = new HashSet<string> { journal.Path, diff.Path, depth.Path } }));
+        Assert.Equal((plan, null), MarketHost.Guarded(plan, null));
 
-        // Срок подтверждения вышел, бюджет уже другой или подтверждения нет — обычные правила бюджета.
-        Assert.Equal((plan, null), MarketHost.Guarded(plan, guard, until));
-        Assert.Equal((plan, null), MarketHost.Guarded(plan, guard with { BudgetBytes = 50 * Gb }, Now));
-        Assert.Equal((plan, null), MarketHost.Guarded(plan, null, Now));
+        // Бюджет плана не тот, что подтверждён (сменился посреди проверки), — не удаляется ничего; срока у подтверждения нет.
+        var other = MarketHost.Guarded(plan, guard with { BudgetBytes = 50 * Gb, SetUtc = Now.AddDays(-3) });
+        Assert.Empty(other.Plan.Remove);
+        Assert.Contains("бюджет только что изменён", other.Held, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Подтверждение_бюджета_на_диске_переживает_перезапуск_а_испорченное_не_удаляет_ничего()
+    {
+        var data = Path.Combine(_root, "confirm");
+        var guard = new BudgetGuard(200 * Gb, new HashSet<string> { "raw/a.qbj", "b/book-diff.qbb" }, Now);
+        BudgetConfirmation.Save(data, guard);
+        var read = BudgetConfirmation.Read(data, 300 * Gb, Now)!;
+        Assert.Equal((guard.BudgetBytes, guard.SetUtc), (read.BudgetBytes, read.SetUtc));
+        Assert.Equal(guard.Paths.Order(StringComparer.Ordinal), read.Paths.Order(StringComparer.Ordinal));
+
+        File.WriteAllText(BudgetConfirmation.PathOf(data), "{ испорчен");
+        var broken = BudgetConfirmation.Read(data, 300 * Gb, Now)!;
+        Assert.Equal((300 * Gb, 0), (broken.BudgetBytes, broken.Paths.Count)); // одна проверка ничего не удалит из-за бюджета
+        Assert.True(File.Exists(BudgetConfirmation.PathOf(data) + ".bad"));
+        Assert.Null(BudgetConfirmation.Read(data, 300 * Gb, Now));
     }
 
     [Fact]
@@ -367,6 +405,13 @@ public sealed class DataWindowViewTests : IDisposable
         Assert.Null(host.SetBudget(200, preview.CheckedUtc));
         Assert.Equal(200, host.BudgetGb);
 
+        // Подтверждение — на диске до проверки, которая применит бюджет; удалять нечего — проверка его снимает.
+        Assert.NotNull(host.Guard);
+        Assert.True(File.Exists(BudgetConfirmation.PathOf(Path.Combine(root, "data"))));
+        await host.RefreshCatalogAsync(full: false, progress: null, TestContext.Current.CancellationToken);
+        Assert.Null(host.Guard);
+        Assert.False(File.Exists(BudgetConfirmation.PathOf(Path.Combine(root, "data"))));
+
         // Каталог проверен заново после расчёта: показанное устарело — бюджет не меняется, окно считает заново.
         var second = host.PreviewBudget(150)!;
         await Task.Delay(20, TestContext.Current.CancellationToken);
@@ -377,6 +422,36 @@ public sealed class DataWindowViewTests : IDisposable
         Assert.Contains("каталог проверен заново", refused.Error, StringComparison.Ordinal);
         Assert.Equal(200, host.BudgetGb);
         Assert.False(service.Snapshot().JobRunning);
+
+        // Тот же запрос по свежему расчёту принимается — время проверки проходит канал без потерь.
+        var third = host.PreviewBudget(150)!;
+        var accepted = service.Handle(RecorderProtocol.ParseRequest(RecorderProtocol.Serialize(request with { ConfirmedCheckedUtc = third.CheckedUtc }))!);
+        Assert.True(accepted.Ok, accepted.Error);
+        Assert.Equal(150, host.BudgetGb);
+        for (var i = 0; i < 200 && service.Snapshot().JobRunning; i++) await Task.Delay(50, TestContext.Current.CancellationToken);
+        Assert.False(service.Snapshot().JobRunning);
+    }
+
+    [Fact]
+    public async Task Неприменённое_подтверждение_бюджета_действует_и_после_перезапуска_записи()
+    {
+        var root = Path.Combine(_root, "restart");
+        var data = Path.Combine(root, "data");
+        BudgetConfirmation.Save(data, new BudgetGuard(200 * Gb, new HashSet<string> { "raw/a.qbj" }, Now));
+
+        // Запись перезапустилась с тем же бюджетом из настроек: подтверждение снова в силе.
+        await using (var same = new MarketHost(data, Path.Combine(root, "logs"), "test", diskBudgetGb: 200))
+        {
+            Assert.Equal(["raw/a.qbj"], same.Guard!.Paths);
+        }
+
+        // С другим бюджетом (настройка не сохранилась) — подтверждение уже не о нём: снимается.
+        await using (var other = new MarketHost(data, Path.Combine(root, "logs"), "test", diskBudgetGb: 300))
+        {
+            Assert.Null(other.Guard);
+        }
+
+        Assert.False(File.Exists(BudgetConfirmation.PathOf(data)));
     }
 
     [Fact]

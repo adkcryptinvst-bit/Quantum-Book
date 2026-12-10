@@ -112,8 +112,9 @@ public sealed class MarketHost : IAsyncDisposable
     private readonly List<BudgetLine> _removedRecently = []; // только под _catalogGate
     private BudgetSnapshot? _budget; // только под _catalogGate
     private BudgetInputs? _budgetInputs; // что знала последняя проверка бюджета: для «что удалится» окна (Volatile)
-    private Previewed? _previewed; // последний расчёт «что удалится» для окна (Volatile)
-    private BudgetGuard? _guard; // что можно удалить из-за нового бюджета из окна (Volatile)
+    private readonly Lock _budgetLock = new(); // новый бюджет, расчёт «что удалится», подтверждение — вместе
+    private Previewed? _previewed; // последний расчёт «что удалится» для окна (под _budgetLock)
+    private BudgetGuard? _guard; // подтверждённое в окне к удалению для нового бюджета (пишется под _budgetLock, читается Volatile)
     private readonly Dictionary<(InstrumentId, DateOnly), (string Key, bool Settled)> _settled = []; // только под _catalogGate
     private Task _catalogLoop = Task.CompletedTask;
     private readonly ArchiveBackfill _backfill;
@@ -127,6 +128,14 @@ public sealed class MarketHost : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(diskBudgetGb);
         _budgetBytes = (long)diskBudgetGb << 30;
         _dataRoot = dataRoot;
+        // Подтверждение нового бюджета, которое ещё не применилось до перезапуска; для другого бюджета — уже не действует.
+        _guard = BudgetConfirmation.Read(dataRoot, _budgetBytes, DateTime.UtcNow);
+        if (_guard is { } saved && saved.BudgetBytes != _budgetBytes)
+        {
+            _guard = null;
+            BudgetConfirmation.Delete(dataRoot);
+        }
+
         _logs = logsDirectory;
         _userAgent = "QuantumBook/" + version;
         _rest = new HttpRestTransport(_clock, _userAgent);
@@ -286,58 +295,70 @@ public sealed class MarketHost : IAsyncDisposable
         return (DataCalendar.Day(catalog, instrument, day, DateTime.UtcNow), File.Exists(report) ? report : null);
     }
 
+    /// <summary>Подтверждение нового бюджета из окна, которое ещё не применила проверка каталога (для тестов).</summary>
+    internal BudgetGuard? Guard => Volatile.Read(ref _guard);
+
     /// <summary>Бюджет диска, ГБ: с запуска — из настроек, потом — из окна «Данные» (TD32).</summary>
     public int BudgetGb => (int)(Volatile.Read(ref _budgetBytes) >> 30);
 
-    /// <summary>
-    /// Сколько после нового бюджета из окна удаляется только подтверждённое: проверка, начатая новым бюджетом, и
-    /// обычные проверки за это время. Дальше — обычные правила бюджета (план 4А.7), как при росте данных.
-    /// </summary>
-    internal static readonly TimeSpan GuardTime = TimeSpan.FromMinutes(30);
-
     /// <summary>Последний расчёт «что удалится»: бюджет, по какой проверке (время входных данных) и какие файлы.</summary>
     internal sealed record Previewed(long BudgetBytes, DateTime CheckedUtc, IReadOnlySet<string> Paths);
-
-    /// <summary>После нового бюджета до <paramref name="UntilUtc"/> удаляются только <paramref name="Paths"/> (подтверждённое в окне).</summary>
-    internal sealed record BudgetGuard(long BudgetBytes, IReadOnlySet<string> Paths, DateTime UntilUtc);
 
     /// <summary>
     /// Новый бюджет диска сразу, без перезапуска записи (TD32). Строка «Данные» меняется сразу. Удаление из-за нового
     /// бюджета — только того, что окно показало и ADK подтвердил: <paramref name="confirmedCheckedUtc"/> — время проверки,
     /// по которой окно считало «что удалится» (<see cref="PreviewBudget"/>); с тех пор каталог проверен заново или
-    /// считали другой бюджет — бюджет не меняется, причина — в ответе. Без подтверждения бюджет меняется, но
-    /// <see cref="GuardTime"/> ничего не удаляется. Потом — обычные правила: с 95 % удаляется самое старое.
+    /// считали другой бюджет — бюджет не меняется, причина — в ответе. Без подтверждения (окно старой версии) из-за
+    /// нового бюджета не удаляется ничего. Подтверждение действует до первой проверки, которая применит этот бюджет
+    /// (<see cref="ApplyBudget"/>), и хранится на диске (<see cref="BudgetConfirmation"/>) — переживает перезапуск записи.
+    /// Потом — обычные правила: с 95 % удаляется самое старое.
     /// </summary>
     /// <returns><see langword="null"/> — бюджет новый; иначе почему нет.</returns>
     public string? SetBudget(int gb, DateTime? confirmedCheckedUtc = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(gb);
         var bytes = (long)gb << 30;
-        IReadOnlySet<string> allowed = new HashSet<string>();
-        if (confirmedCheckedUtc is { } at)
+        lock (_budgetLock)
         {
-            if (Volatile.Read(ref _previewed) is not { } previewed || previewed.BudgetBytes != bytes || previewed.CheckedUtc != at
-                || Volatile.Read(ref _budgetInputs)?.AtUtc != at)
+            IReadOnlySet<string> allowed = new HashSet<string>(StringComparer.Ordinal);
+            if (confirmedCheckedUtc is { } at)
             {
-                return "после расчёта «что удалится» каталог проверен заново или посчитан другой бюджет — нажмите «Применить» ещё раз и посмотрите, что удалится сейчас";
+                if (_previewed is not { } previewed || previewed.BudgetBytes != bytes || previewed.CheckedUtc != at
+                    || Volatile.Read(ref _budgetInputs)?.AtUtc != at)
+                {
+                    return "после расчёта «что удалится» каталог проверен заново или посчитан другой бюджет — нажмите «Применить» ещё раз и посмотрите, что удалится сейчас";
+                }
+
+                allowed = previewed.Paths;
             }
 
-            allowed = previewed.Paths;
+            var guard = new BudgetGuard(bytes, allowed, DateTime.UtcNow);
+            try
+            {
+                BudgetConfirmation.Save(_dataRoot, guard);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return "не записано подтверждение удаления (" + exception.Message + ")";
+            }
+
+            Volatile.Write(ref _guard, guard);
+            Volatile.Write(ref _budgetBytes, bytes);
         }
 
-        Volatile.Write(ref _guard, new BudgetGuard(bytes, allowed, DateTime.UtcNow + GuardTime));
-        Volatile.Write(ref _budgetBytes, bytes);
         UpdateStorage(s => s);
         return null;
     }
 
     /// <summary>
     /// Удаление по решению бюджета, пока действует подтверждение нового бюджета из окна: только подтверждённые файлы
-    /// (день стакана — целиком или никак). Остальное ждёт конца <see cref="GuardTime"/> — причина в примечании.
+    /// (день стакана — целиком или никак, как в <see cref="DiskBudget"/>). Бюджет плана не тот, что подтверждён (бюджет
+    /// сменился посреди проверки), — не удаляется ничего. Примечание — сколько не удалено и почему.
     /// </summary>
-    internal static (BudgetPlan Plan, string? Held) Guarded(BudgetPlan plan, BudgetGuard? guard, DateTime utcNow)
+    internal static (BudgetPlan Plan, string? Held) Guarded(BudgetPlan plan, BudgetGuard? guard)
     {
-        if (guard is null || utcNow >= guard.UntilUtc || guard.BudgetBytes != plan.BudgetBytes || plan.Remove.Count == 0) return (plan, null);
+        if (guard is null || plan.Remove.Count == 0) return (plan, null);
+        if (guard.BudgetBytes != plan.BudgetBytes) return (plan with { Remove = [] }, "бюджет только что изменён — удаление при следующей проверке");
         var keep = plan.Remove
             .GroupBy(r => r.Category == CatalogCategory.Book && r.Instrument is { } id && r.Day is { } day ? $"book|{id}|{day:yyyy-MM-dd}" : r.Path)
             .Where(g => g.All(r => guard.Paths.Contains(r.Path)))
@@ -346,9 +367,22 @@ public sealed class MarketHost : IAsyncDisposable
         var remove = plan.Remove.Where(keep.Contains).ToList();
         if (remove.Count == plan.Remove.Count) return (plan, null);
         var held = plan.Remove.Count - remove.Count;
-        var local = guard.UntilUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture);
         return (plan with { Remove = remove },
-            $"новый бюджет из окна «Данные»: удаляется только подтверждённое; ещё файлов {held} ({StorageText.Gigabytes(plan.Remove.Except(remove).Sum(r => r.Bytes))} ГБ) — после {local} по обычным правилам (или «Применить» в окне «Данные» ещё раз)");
+            $"новый бюджет из окна «Данные»: удаляется только показанное в окне; ещё файлов {held} ({StorageText.Gigabytes(plan.Remove.Except(remove).Sum(r => r.Bytes))} ГБ) не показаны — по обычным правилам удалятся, только если занято снова будет ≥ {DiskBudget.ActPercent} %");
+    }
+
+    /// <summary>
+    /// Подтверждение применено проверкой: дальше — обычные правила. Новое подтверждение (окно успело снова) не трогаем.
+    /// Файл не удалился — после перезапуска записи он задержит удаление на одну проверку (подтверждённое уже удалено).
+    /// </summary>
+    private void ConsumeGuard(BudgetGuard guard)
+    {
+        lock (_budgetLock)
+        {
+            if (!ReferenceEquals(_guard, guard)) return;
+            Volatile.Write(ref _guard, null);
+            BudgetConfirmation.Delete(_dataRoot);
+        }
     }
 
     /// <summary>
@@ -495,22 +529,33 @@ public sealed class MarketHost : IAsyncDisposable
         BudgetRun? run = null;
         BudgetPlan plan;
         string? note = null;
+        string? heldNote = null;
         try
         {
             var now = DateTime.UtcNow;
             (plan, note) = PlanBudget(catalog, refresh, now);
-            var (allowed, held) = Guarded(plan, Volatile.Read(ref _guard), now);
+            // Подтверждение — после бюджета плана: SetBudget пишет его раньше бюджета, поэтому новый бюджет без своего
+            // подтверждения здесь не встретится (а старый бюджет с новым подтверждением не удалит ничего).
+            var guard = Volatile.Read(ref _guard);
+            var (allowed, held) = Guarded(plan, guard);
+            heldNote = held;
             if (held is not null) note = Join(note, held);
             if (allowed.Remove.Count > 0 && ClockProblem(now, _clock.NowUs(), Venues.Select(v => v.Session?.Status.ClockOffsetMs)) is { } clock)
             {
-                note = Join(note, "удаление отложено: " + clock);
+                note = Join(note, "удаление отложено: " + clock); // подтверждение нового бюджета ждёт вместе с удалением
             }
-            else if (allowed.Remove.Count > 0)
+            else
             {
-                report.Report($"бюджет диска: занято {DiskBudget.Percent(allowed.UsedBytes, allowed.BudgetBytes)} % — удаляю самое старое ({allowed.Remove.Count} файлов, {StorageText.Gigabytes(allowed.UsedBytes - allowed.UsedAfter)} ГБ)…");
-                run = DiskBudget.Apply(_dataRoot, _logs, allowed, now, cancel);
-                foreach (var item in run.Removed) Remember(new BudgetLine(DiskBudget.Describe(item), item.Bytes, now));
-                foreach (var kept in run.Kept) Remember(new BudgetLine(DiskBudget.Describe(kept.Item), kept.Item.Bytes, now, kept.Error));
+                if (allowed.Remove.Count > 0)
+                {
+                    report.Report($"бюджет диска: занято {DiskBudget.Percent(allowed.UsedBytes, allowed.BudgetBytes)} % — удаляю самое старое ({allowed.Remove.Count} файлов, {StorageText.Gigabytes(allowed.UsedBytes - allowed.UsedAfter)} ГБ)…");
+                    run = DiskBudget.Apply(_dataRoot, _logs, allowed, now, cancel);
+                    foreach (var item in run.Removed) Remember(new BudgetLine(DiskBudget.Describe(item), item.Bytes, now));
+                    foreach (var kept in run.Kept) Remember(new BudgetLine(DiskBudget.Describe(kept.Item), kept.Item.Bytes, now, kept.Error));
+                }
+
+                // Эта проверка применила подтверждённый бюджет: дальше — обычные правила (с 95 %).
+                if (guard is not null && guard.BudgetBytes == plan.BudgetBytes) ConsumeGuard(guard);
             }
         }
         catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
@@ -528,7 +573,7 @@ public sealed class MarketHost : IAsyncDisposable
             try
             {
                 (plan, note) = PlanBudget(catalog, refresh, DateTime.UtcNow);
-                if (Guarded(plan, Volatile.Read(ref _guard), DateTime.UtcNow).Held is { } held) note = Join(note, held);
+                if (heldNote is not null) note = Join(note, heldNote);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
             {
@@ -622,7 +667,7 @@ public sealed class MarketHost : IAsyncDisposable
         var now = DateTime.UtcNow;
         var bytes = (long)gb << 30;
         var plan = DiskBudget.Plan(inputs.Files, inputs.Loose, inputs.UsedBytes, bytes, DiskBudget.FreeBytes(_dataRoot), now, inputs.JournalDone);
-        Volatile.Write(ref _previewed, new Previewed(bytes, inputs.AtUtc, plan.Remove.Select(r => r.Path).ToHashSet(StringComparer.Ordinal)));
+        lock (_budgetLock) _previewed = new Previewed(bytes, inputs.AtUtc, plan.Remove.Select(r => r.Path).ToHashSet(StringComparer.Ordinal));
         return Preview(inputs, plan, ClockProblem(now, _clock.NowUs(), Venues.Select(v => v.Session?.Status.ClockOffsetMs)));
     }
 

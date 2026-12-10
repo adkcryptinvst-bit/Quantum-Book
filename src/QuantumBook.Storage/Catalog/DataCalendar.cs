@@ -243,17 +243,39 @@ public static class DataCalendar
 
         if (stream == DataKind.Journal)
         {
-            // Полоса — от первой до последней записи журнала (дыры внутри журнала каталог не считает).
-            var journal = files.Where(f => f.MissingSinceUtc is null && f.FirstTimeUs is not null && f.LastTimeUs is not null)
+            // Полоса — от первой до последней записи журнала. «Полный» — журнал от начала до конца дня (края — до
+            // минуты); дыры внутри журнала каталог не считает: полнота данных — в строках сделок, стакана и событий.
+            var journal = files.Where(f => f.FirstTimeUs is not null && f.LastTimeUs is not null)
                 .Select(f => Clip(new DaySpan(f.FirstTimeUs!.Value, f.LastTimeUs!.Value, SpanKind.Recorded, null), start, end))
                 .OfType<DaySpan>()
                 .ToList();
-            return Result(DayState.Full, $"сырой журнал есть: {Gigabytes(bytes)} ГБ" + (live ? ", день идёт" : string.Empty), spans: journal);
+            var edges = new List<DaySpan>();
+            if (journal.Count == 0)
+            {
+                edges.Add(new DaySpan(start, end, SpanKind.Missing, "в журнале нет ни одной целой записи"));
+            }
+            else
+            {
+                var from = journal.Min(j => j.FromUs);
+                var to = journal.Max(j => j.ToUs);
+                if (from - start > EventsEdgeToleranceUs) edges.Add(new DaySpan(start, from, SpanKind.Missing, $"журнал начался в {Time(from)}"));
+                if (end - to > EventsEdgeToleranceUs) edges.Add(new DaySpan(to, end, SpanKind.Missing, open ? $"журнала после {Time(to)} ещё нет в каталоге" : $"журнал кончился в {Time(to)}"));
+            }
+
+            var gaps = Merge(edges, start, end);
+            if (notChecked is not null) gaps.Add(notChecked);
+            var gapUs = gaps.Sum(g => g.ToUs - g.FromUs);
+            var size = $"сырой журнал {Gigabytes(bytes)} ГБ";
+            return gapUs == 0
+                ? Result(DayState.Full, size + (live ? ", день идёт" : ", весь день"), spans: journal)
+                : Result(DayState.Partial, $"{size}; {Reasons(gaps, gapUs)}", gapUs, spans: [.. journal, .. gaps]);
         }
 
         // Дыры файла ещё не посчитаны (каталог прошлой версии, первая проверка не дошла до файла): «полным» быть не может,
-        // а время с данными — не «наша запись без пропусков», а «не проверено».
+        // а время с данными — не «наша запись без пропусков», а «не проверено». Сделки, сверенные с архивом по тому же
+        // размеру файла, проверены сверкой: их время — запись.
         var holesUnknown = recorded is { HolesKnown: false };
+        var reconciled = stream == DataKind.Trades && mark is not null && (recorded is null || mark.RecordedBytes == recorded.Bytes);
 
         // Время без данных: края дня, дыры, отметки качества потока, непроверенное каталогом время.
         var missing = new List<DaySpan>();
@@ -273,7 +295,7 @@ public static class DataCalendar
             if (first - start > tolerance) missing.Add(new DaySpan(start, first, SpanKind.Missing, $"запись началась в {Time(first)}"));
             if (end - lastUs > tolerance) missing.Add(new DaySpan(lastUs, end, SpanKind.Missing, open ? $"данных после {Time(lastUs)} ещё нет в каталоге" : $"запись кончилась в {Time(lastUs)}"));
             foreach (var hole in holes) missing.Add(new DaySpan(hole.FromUs, hole.ToUs, SpanKind.Missing, $"нет данных {Duration(hole.LengthUs)}"));
-            covered.AddRange(Cover(first, lastUs, holes, holesUnknown ? SpanKind.Unknown : SpanKind.Recorded));
+            covered.AddRange(Cover(first, lastUs, holes, holesUnknown && !reconciled ? SpanKind.Unknown : SpanKind.Recorded));
         }
         else if (recorded is not null)
         {

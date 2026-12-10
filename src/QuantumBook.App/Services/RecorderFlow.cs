@@ -105,13 +105,17 @@ internal sealed class RecorderFlow : IRecorderTrayActions
         _desktop.Shutdown();
     }
 
-    /// <summary>Настройки читаются заново перед изменением: окно могло их поменять (например, путь к данным).</summary>
+    /// <summary>
+    /// Настройки читаются заново перед изменением: окно могло их поменять (путь к данным, бюджет диска). Файл не
+    /// прочитан или испорчен — настройка действует до выхода, а файл не затирается настройками по умолчанию.
+    /// </summary>
     private void ChangeSettings(Func<AppSettings, AppSettings> change)
     {
-        _settings = change(_settingsStore.Load().Settings);
+        var (current, problem) = _settingsStore.Load();
+        _settings = change(problem is null && File.Exists(_settingsStore.FilePath) ? current : _settings);
         try
         {
-            _settingsStore.Save(_settings);
+            if (problem is null) _settingsStore.Save(_settings);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {

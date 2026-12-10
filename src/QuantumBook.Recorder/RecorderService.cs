@@ -129,7 +129,7 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
         {
             Ok = true,
             JobStarted = started.Ok,
-            Message = started.Ok ? $"бюджет диска {value} ГБ" : $"бюджет диска {value} ГБ; применится при обычной проверке каталога (не позже чем через 10 минут)",
+            Message = started.Ok ? $"бюджет диска {value} ГБ" : $"бюджет диска {value} ГБ; идёт другая задача — применится при следующей проверке каталога (обычно в пределах 10 минут), удалится только показанное",
         };
     }
 

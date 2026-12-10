@@ -78,7 +78,7 @@ public sealed class RecorderServer : IAsyncDisposable
             {
                 response = RecorderResponse.Fail("запрос не разобран: " + exception.Message);
             }
-            catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
+            catch (Exception exception) when (exception is not OutOfMemoryException && !(exception is OperationCanceledException && _stop.IsCancellationRequested))
             {
                 // Любой сбой обработки — ответ с причиной: окно не ждёт до тайм-аута, канал живёт дальше.
                 response = RecorderResponse.Fail(exception.Message);

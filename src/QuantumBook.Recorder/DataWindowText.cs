@@ -171,24 +171,24 @@ public static class DataWindowText
     public static IReadOnlyList<string> Spans(DayLine line, int max = 100)
     {
         ArgumentNullException.ThrowIfNull(line);
-        if (line.Stream == DataKind.Journal)
+        var journal = line.Stream == DataKind.Journal;
+        var lines = new List<string>();
+        if (journal && line.Spans.Where(s => s.Kind == SpanKind.Recorded).ToList() is { Count: > 0 } records)
         {
-            return line.Spans.Count == 0
-                ? []
-                : [$"записи журнала {DataCalendar.Time(line.Spans.Min(s => s.FromUs))}–{DataCalendar.EndTime(line.Spans.Max(s => s.ToUs))} (дыры внутри сырого журнала не считаются)"];
+            lines.Add($"записи журнала {DataCalendar.Time(records.Min(s => s.FromUs))}–{DataCalendar.EndTime(records.Max(s => s.ToUs))} (дыры внутри сырого журнала не считаются)");
         }
 
         var shown = line.Spans.Where(s => s.Kind != SpanKind.Recorded).OrderBy(s => s.FromUs).ThenBy(s => s.ToUs).ToList();
-        var lines = shown.Take(max).Select(s =>
+        lines.AddRange(shown.Take(max).Select(s =>
             $"{DataCalendar.Time(s.FromUs)}–{DataCalendar.EndTime(s.ToUs)} · {DataCalendar.Duration(s.ToUs - s.FromUs)} · "
             + s.Kind switch
             {
                 SpanKind.Filled => "дозаполнено из архива биржи",
                 SpanKind.Unknown => "данные есть, дыры в них ещё не посчитаны (идёт проверка каталога)",
                 _ => "пропуск: " + (s.Reason ?? "нет данных"),
-            }).ToList();
+            }));
         if (shown.Count > max) lines.Add($"… и ещё отрезков: {N(shown.Count - max)}");
-        if (shown.Count == 0 && line.Spans.Count > 0)
+        if (!journal && shown.Count == 0 && line.Spans.Count > 0)
         {
             // «Пропусков нет» — только у полного дня: у неполного причина не во времени (сверка, отметка без длины).
             lines.Add(line.Cell.State != DayState.Full
@@ -278,6 +278,7 @@ public static class DataWindowText
             text.Append(CultureInfo.InvariantCulture, $" Даже после этого бюджет останется превышен: до {DiskBudget.TargetPercent}\u00A0% по правилам не освободить, строка «Данные» станет красной, а дозаполнение из архивов не качается, пока занято ≥\u00A0{DiskBudget.ActPercent}\u00A0%.");
         }
 
+        text.Append(" Удалится только показанное ниже; дальше — обычные правила бюджета (с 95\u00A0% — самое старое).");
         text.Append(" Сделки, события, спецификации, каталог и история свечей не удаляются никогда.");
         if (preview.Note is { } note) text.Append(' ').Append(Capital(note)).Append('.');
         text.Append(preview.CheckedUtc is { } at ? $" Расчёт по проверке каталога {Local(at)}; запись перед удалением проверит всё ещё раз." : string.Empty);
