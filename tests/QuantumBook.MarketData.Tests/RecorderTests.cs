@@ -252,21 +252,24 @@ public sealed class RecorderTests
                 Assert.Null(host.Storage.Summary);
                 Assert.Contains("через 2 минуты", host.Storage.Status, StringComparison.Ordinal);
 
+                // Каталог не открывается (на месте market.db — папка): строка каталога говорит об этом, задача не падает.
+                var blocker = Path.Combine(data, "market.db");
+                Directory.CreateDirectory(blocker);
+                await Assert.ThrowsAsync<IOException>(() => host.RefreshCatalogAsync(full: false, progress: null, TestContext.Current.CancellationToken));
+                Assert.StartsWith("проверка каталога не удалась: ", host.Storage.Status, StringComparison.Ordinal);
+                Assert.False(host.Storage.Running);
+
+                // Следующая проверка открывает каталог заново.
+                Directory.Delete(blocker);
                 var result = await host.RefreshCatalogAsync(full: true, progress: null, TestContext.Current.CancellationToken);
                 Assert.True(result.Full);
                 Assert.False(host.Storage.Running);
                 Assert.NotNull(host.Storage.Summary?.FullCheckUtc);
                 Assert.StartsWith("полная проверка: файлов рынка 0", host.Storage.Status, StringComparison.Ordinal);
                 Assert.Same(host.Storage, SnapshotBuilder.Build(host, new RecorderIdentity("dev", 0, "x", 1, 0), true, true, null, false).Storage);
-
-                // Папка данных пропала (диск отключён): строка каталога говорит об этом, итог прошлой проверки остаётся.
-                Directory.Delete(data, recursive: true);
-                File.WriteAllText(data, "не папка");
-                await Assert.ThrowsAnyAsync<Exception>(() => host.RefreshCatalogAsync(full: false, progress: null, TestContext.Current.CancellationToken));
-                Assert.NotNull(host.Storage.Summary);
-                Assert.StartsWith("проверка каталога не удалась: ", host.Storage.Status, StringComparison.Ordinal);
-                File.Delete(data);
             }
+
+            Assert.True(File.Exists(Path.Combine(root, "data", "market.db")));
         }
         finally
         {

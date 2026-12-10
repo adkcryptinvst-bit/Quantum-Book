@@ -193,6 +193,7 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
     private string _recorderLine = string.Empty;
     private string _recorderDetails = string.Empty;
     private string _storage = string.Empty;
+    private bool _storageAvailable;
     private bool _recorderOk;
     private bool _recorderOutdated;
     private bool _hasPending;
@@ -207,7 +208,7 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
         CheckCompletenessCommand = new AsyncRelayCommand(
             () => CommandAsync(new RecorderRequest { Op = RecorderOp.CheckCompleteness, Day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) }),
             () => !IsBusy);
-        CheckStorageCommand = new AsyncRelayCommand(() => CommandAsync(new RecorderRequest { Op = RecorderOp.CheckStorage }), () => !IsBusy && RecorderOk);
+        CheckStorageCommand = new AsyncRelayCommand(() => CommandAsync(new RecorderRequest { Op = RecorderOp.CheckStorage }), () => !IsBusy && RecorderOk && _storageAvailable);
         CheckUpdatesCommand = new AsyncRelayCommand(_updates.CheckNowAsync, () => !_updates.Current.IsDeveloper);
         RestartCommand = new RelayCommand(restart);
         StartRecorderCommand = new RelayCommand(StartRecorder);
@@ -362,6 +363,11 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
 
         ActionText = string.Join("\n", new[] { snapshot.Job, _localAction }.Where(t => !string.IsNullOrEmpty(t)));
         StorageText = StorageLine(snapshot.Storage);
+        if (_storageAvailable != snapshot.Storage is not null)
+        {
+            _storageAvailable = snapshot.Storage is not null; // у записи старше каталога команды нет
+            CheckStorageCommand.NotifyCanExecuteChanged();
+        }
         Venues = [.. snapshot.Venues.Select(v => Build(v, snapshot.NowUs))];
         QualityText = $"Журнал качества: {snapshot.LogsDirectory}{Path.DirectorySeparatorChar}quality-*.jsonl · записано {MarketText.Number(snapshot.QualityWritten)}"
                       + (snapshot.QualityLost > 0 ? $" · потеряно {MarketText.Number(snapshot.QualityLost)}" : string.Empty);
@@ -370,16 +376,16 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
     private static string StorageLine(StorageSnapshot? storage)
     {
         if (storage is null) return "Каталог хранилища: запись старой версии, его нет — «Обновить запись»";
-        if (storage.Summary is not { } s) return "Каталог хранилища: " + (storage.Status ?? "ещё не проверен");
+        if (storage.Summary is not { } s) return "Каталог хранилища: " + (string.IsNullOrEmpty(storage.Status) ? "ещё не проверен" : storage.Status);
         var days = s.FirstDay is { } first && s.LastDay is { } last ? $"дней {MarketText.Number(s.Days)} ({first:dd.MM}–{last:dd.MM})" : "дней с данными пока нет";
-        var categories = string.Join(" · ", s.Usage.Where(u => u.Bytes > 0).OrderByDescending(u => u.Bytes).Select(u => $"{CatalogCategory.Describe(u.Category)} {Format.Gigabytes(u.Bytes)} ГБ"));
+        var categories = string.Join(" · ", (s.Usage ?? []).Where(u => u.Bytes > 0).OrderByDescending(u => u.Bytes).Select(u => $"{CatalogCategory.Describe(u.Category)} {Format.Gigabytes(u.Bytes)} ГБ"));
         return $"Хранилище: {Format.Gigabytes(s.TotalBytes)} ГБ · файлов рынка {MarketText.Number(s.Files)}, {days}"
                + (s.Problems > 0 ? $" · ПРОБЛЕМ {MarketText.Number(s.Problems)}" : " · проблем нет")
                + $" · пропусков {MarketText.Number(s.Gaps)}"
                + (s.RefreshedUtc is { } refreshed ? $" · проверено {refreshed.ToLocalTime():dd.MM HH:mm}" : string.Empty)
                + (s.FullCheckUtc is { } fullCheck ? $", полностью {fullCheck.ToLocalTime():dd.MM HH:mm}" : ", полной проверки ещё не было")
                + (categories.Length > 0 ? "\n" + categories : string.Empty)
-               + (storage.Status is { } status ? "\n" + char.ToUpper(status[0], Format.Russian) + status[1..] : string.Empty)
+               + (storage.Status is { Length: > 0 } status ? "\n" + char.ToUpper(status[0], Format.Russian) + status[1..] : string.Empty)
                + (storage.Recovered is { } recovered ? "\nКаталог: " + recovered : string.Empty);
     }
 
@@ -399,7 +405,7 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
                            + (store.Recovered is { } storeRecovered ? $" · восстановлен: {storeRecovered}" : string.Empty);
         }
 
-        if (venue.Rebuild is { } rebuild) journalText += "\n" + char.ToUpper(rebuild[0], Format.Russian) + rebuild[1..];
+        if (venue.Rebuild is { Length: > 0 } rebuild) journalText += "\n" + char.ToUpper(rebuild[0], Format.Russian) + rebuild[1..];
         if (venue.Session is not { } session)
         {
             return new VenueRow($"{venue.Name} · {venue.Instrument}", venue.Startup ?? "запуск…", string.Empty, string.Empty, journalText, []);

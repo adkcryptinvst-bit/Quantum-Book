@@ -188,22 +188,115 @@ public sealed class MarketCatalogTests : IDisposable
         Assert.Equal(1, catalog.Summary.Problems);
     }
 
+    /// <summary>Блок A больше 64 КБ (две записи), затем блок B (одна запись); блоки P и B одного размера.</summary>
+    private string Blocks(params (long Time, byte[] Payload)[][] blocks)
+    {
+        var path = SegmentFormat.FilePath(_root, Btc, Day, SegmentKind.Trades, "agg");
+        using var appender = SegmentAppender.Open(path, SegmentKind.Trades, Btc, Day, "agg", 3);
+        foreach (var block in blocks)
+        {
+            foreach (var (time, payload) in block) appender.Add(time, 0, (_, buffer) => buffer.Write(payload));
+            appender.CloseBlock();
+        }
+
+        return path;
+    }
+
     [Fact]
     public void Файл_заменённый_с_новым_началом_проверяется_заново_целиком()
     {
-        var path = Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 100), Us(Day, 101)]);
+        var noise = new byte[70_000];
+        new Random(9).NextBytes(noise);
+        (long, byte[])[] a = [(Us(Day, 100), noise), (Us(Day, 101), [1])];
+        (long, byte[])[] b = [(Us(Day, 102), [2])];
+        (long, byte[])[] p = [(Us(Day, 1), [2])]; // тот же размер, что у B: прежний конец попадает ровно на границу блока
+        var path = Blocks(a, b);
         using var catalog = MarketCatalog.Open(_root, new Clock(DayStart.AddHours(12)));
         catalog.Refresh(false, cancel: TestContext.Current.CancellationToken);
 
-        // Пересборка ставит восстановленную часть спереди: файл длиннее, но прежний конец уже не конец.
-        var merged = path + ".merge";
-        File.Move(path, merged);
-        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 1), Us(Day, 2), Us(Day, 3)], [Us(Day, 100), Us(Day, 101)]);
-        File.Delete(merged);
+        // Пересборка ставит восстановленную часть спереди: файл длиннее, а продолжение с прежнего конца дало бы верное
+        // число записей, но неверное первое время — видно только по началу файла.
+        File.Delete(path);
+        Blocks(p, a, b);
 
         catalog.Refresh(false, cancel: TestContext.Current.CancellationToken);
         var entry = catalog.Files().Single();
-        Assert.Equal((2, 5L, Us(Day, 1), Us(Day, 101), (string?)null), (entry.Blocks, entry.Records, entry.FirstTimeUs, entry.LastTimeUs, entry.Problem));
+        var full = SegmentReader.Scan(path);
+        Assert.Equal((3, 4L, Us(Day, 1), Us(Day, 102), (string?)null), (entry.Blocks, entry.Records, entry.FirstTimeUs, entry.LastTimeUs, entry.Problem));
+        Assert.Equal((full.Blocks, full.Records, full.FirstTimeUs), (entry.Blocks, entry.Records, entry.FirstTimeUs));
+    }
+
+    [Fact]
+    public void Закрытый_день_может_расти_но_не_укорачиваться()
+    {
+        var path = Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 1), Us(Day, 2)], [Us(Day, 3)]);
+        Age(Old);
+        var clock = new Clock(DayStart.AddDays(2));
+        using var catalog = MarketCatalog.Open(_root, clock);
+        catalog.Refresh(false, cancel: TestContext.Current.CancellationToken);
+        var hashed = catalog.Files().Single().Sha256;
+
+        // Поздняя запись дописана (догрузка после обрыва): закрытый день вырос — новый образец SHA-256, проблемы нет.
+        using (var appender = SegmentAppender.Open(path, SegmentKind.Trades, Btc, Day, "agg", 3))
+        {
+            appender.Add(Us(Day, 4), 0, (_, buffer) => buffer.Write([(byte)3]));
+            appender.CloseBlock();
+        }
+
+        File.SetLastWriteTimeUtc(path, Old.AddHours(1));
+        Assert.Empty(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems);
+        var grown = catalog.Files().Single();
+        Assert.NotEqual(hashed, grown.Sha256);
+
+        // Файл укоротили — сразу проблема, даже пока он «свежий»; образец остаётся прежним.
+        using (var cut = new FileStream(path, FileMode.Open, FileAccess.Write))
+        {
+            cut.SetLength(grown.Bytes - 20);
+        }
+
+        var problem = Assert.Single(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems);
+        Assert.Contains("стал короче", problem, StringComparison.Ordinal);
+        Assert.Equal(grown.Sha256, catalog.Files().Single().Sha256);
+
+        // И после того, как он «остыл», полная проверка его не прощает.
+        File.SetLastWriteTimeUtc(path, Old.AddHours(2));
+        Assert.Contains("SHA-256", Assert.Single(catalog.Refresh(true, cancel: TestContext.Current.CancellationToken).Problems), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Неразбираемый_файл_событий_проблема_этого_файла_а_проверка_идёт_дальше()
+    {
+        var trades = Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 1)]);
+        var events = SegmentFormat.FilePath(_root, Btc, Day, SegmentKind.Events, string.Empty);
+        await using (var store = new MarketStore(_root, Btc))
+        {
+            store.Publish(Quality(Us(Day, 20), StreamState.Gap, Us(Day, 15), Us(Day, 20)));
+        }
+
+        // Блок с целым CRC, но запись, которой программа не знает (например, от новой версии).
+        using (var appender = SegmentAppender.Open(events, SegmentKind.Events, Btc, Day, string.Empty, 3))
+        {
+            appender.Add(Us(Day, 30), 0, (_, buffer) => buffer.Write<byte>([0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 9, 9, 9]));
+            appender.CloseBlock();
+        }
+
+        using var catalog = MarketCatalog.Open(_root, new Clock(DayStart.AddHours(12)));
+        var refresh = catalog.Refresh(false, cancel: TestContext.Current.CancellationToken);
+        Assert.Contains("отметки качества не разбираются", Assert.Single(refresh.Problems), StringComparison.Ordinal);
+        Assert.Equal(2, catalog.Files().Count);
+        Assert.Single(catalog.Gaps(Btc, Day, Day)); // интервал до испорченной записи прочитан
+        Assert.Equal(Rel(_root, trades), catalog.Files().Single(f => f.Kind == CatalogKind.Trades).Path);
+    }
+
+    [Fact]
+    public void Остановка_прерывает_проверку_большого_файла()
+    {
+        var path = Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 1)], [Us(Day, 2)], [Us(Day, 3)]);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() => SegmentReader.Scan(path, null, cancelled.Token));
+        using var catalog = MarketCatalog.Open(_root, new Clock(DayStart.AddHours(12)));
+        Assert.Throws<OperationCanceledException>(() => catalog.Refresh(true, cancel: cancelled.Token));
     }
 
     [Fact]
@@ -333,19 +426,72 @@ public sealed class MarketCatalogTests : IDisposable
     }
 
     [Fact]
-    public void Все_версии_спецификации_хранятся()
+    public void Все_версии_спецификации_в_файле_и_каталог_их_восстанавливает()
     {
         var v1 = Specs.BinancePerp;
         var v2 = v1.WithTickSize("0.05", Us(Day, 3600));
+        Assert.True(SpecHistory.Append(_root, v1));
+        Assert.True(SpecHistory.Append(_root, v2));
+        Assert.False(SpecHistory.Append(_root, v1)); // запись видит ту же версию при каждом запуске — дубля нет
+        var v2Other = v2 with { MinQtyUnits = 5 }; // та же версия с другим содержимым — тоже сохраняется
+        Assert.True(SpecHistory.Append(_root, v2Other));
+
         using (var catalog = MarketCatalog.Open(_root))
         {
-            catalog.RecordSpec(v1);
-            catalog.RecordSpec(v2);
-            catalog.RecordSpec(v1); // запись видит одну версию при каждом запуске — дубль не нужен
+            catalog.Refresh(false, cancel: TestContext.Current.CancellationToken);
+            Assert.Equal([v1, v2, v2Other], catalog.Specs(Btc));
+            Assert.Empty(catalog.Specs(Specs.BybitPerp.Id));
+        }
+
+        // Каталог другой версии откладывается и собирается заново — версии спецификаций не теряются: они в файле.
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={MarketCatalog.PathOf(_root)};Pooling=false"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA user_version=2;";
+            command.ExecuteNonQuery();
         }
 
         using var reopened = MarketCatalog.Open(_root);
-        Assert.Equal([v1, v2], reopened.Specs(Btc));
-        Assert.Empty(reopened.Specs(Specs.BybitPerp.Id));
+        Assert.NotNull(reopened.Recovered);
+        Assert.Empty(reopened.Specs(Btc));
+        reopened.Refresh(false, cancel: TestContext.Current.CancellationToken);
+        Assert.Equal([v1, v2, v2Other], reopened.Specs(Btc));
+    }
+
+    [Fact]
+    public void Оборванная_строка_истории_не_мешает_следующей()
+    {
+        var v1 = Specs.BinancePerp;
+        SpecHistory.Append(_root, v1);
+        File.AppendAllText(SpecHistory.PathOf(_root, Btc), "{\"id\":\"binance:linear_perp:BTC"); // обрыв питания
+        var v2 = v1.WithTickSize("0.05", Us(Day, 3600));
+        SpecHistory.Append(_root, v2);
+
+        var (specs, bad) = SpecHistory.Read(SpecHistory.PathOf(_root, Btc));
+        Assert.Equal([v1, v2], specs);
+        Assert.Equal(1, bad);
+        using var catalog = MarketCatalog.Open(_root);
+        Assert.Contains("строк не разобрано 1", Assert.Single(catalog.Refresh(false, cancel: TestContext.Current.CancellationToken).Problems), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Второй_испорченный_каталог_не_затирает_первый()
+    {
+        Directory.CreateDirectory(_root);
+        var path = MarketCatalog.PathOf(_root);
+        File.WriteAllBytes(path, Encoding.ASCII.GetBytes(new string('x', 8192)));
+        using (MarketCatalog.Open(_root))
+        {
+        }
+
+        File.WriteAllBytes(path, Encoding.ASCII.GetBytes(new string('y', 8192)));
+        using (var catalog = MarketCatalog.Open(_root))
+        {
+            Assert.Contains(".bad-", catalog.Recovered, StringComparison.Ordinal);
+        }
+
+        Assert.Equal((byte)'x', File.ReadAllBytes(path + ".bad")[0]);
+        Assert.Single(Directory.GetFiles(_root, MarketCatalog.FileName + ".bad-*"));
     }
 }

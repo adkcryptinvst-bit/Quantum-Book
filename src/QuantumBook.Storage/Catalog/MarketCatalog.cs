@@ -262,12 +262,14 @@ public sealed class MarketCatalog : IDisposable
                 PRIMARY KEY(path, stream, state, from_us)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS gaps_day ON gaps(instrument, day);
             CREATE TABLE IF NOT EXISTS specs(
+                path TEXT NOT NULL,
+                line INTEGER NOT NULL,
                 instrument TEXT NOT NULL,
                 version INTEGER NOT NULL,
                 valid_from_us INTEGER NOT NULL,
                 json TEXT NOT NULL,
-                seen INTEGER NOT NULL,
-                PRIMARY KEY(instrument, version)) WITHOUT ROWID;
+                PRIMARY KEY(path, line)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS specs_instrument ON specs(instrument, version);
             CREATE TABLE IF NOT EXISTS usage(category TEXT PRIMARY KEY, files INTEGER NOT NULL, bytes INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
             """, transaction);
@@ -282,12 +284,16 @@ public sealed class MarketCatalog : IDisposable
     private static string SetAside(string path, string reason)
     {
         SqliteConnection.ClearAllPools();
+        // Прежний отложенный каталог не затирается: новый получает время в имени.
+        var bad = File.Exists(path + ".bad")
+            ? $"{path}.bad-{DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)}"
+            : path + ".bad";
         foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
         {
-            if (File.Exists(path + suffix)) File.Move(path + suffix, path + ".bad" + suffix, overwrite: true);
+            if (File.Exists(path + suffix)) File.Move(path + suffix, bad + suffix, overwrite: true);
         }
 
-        return $"{FileName} не читается ({reason}), отложен как {FileName}.bad; каталог собирается заново по файлам";
+        return $"{FileName} не читается ({reason}), отложен как {System.IO.Path.GetFileName(bad)}; каталог собирается заново по файлам";
     }
 
     /// <summary>
@@ -332,6 +338,7 @@ public sealed class MarketCatalog : IDisposable
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var usage = new Dictionary<string, (long Files, long Bytes)>(StringComparer.Ordinal);
         var problems = new List<string>();
+        var specFiles = new List<(string Relative, FileInfo Info)>();
         int scanned = 0, hashed = 0, files = 0;
 
         foreach (var info in Walk())
@@ -340,6 +347,7 @@ public sealed class MarketCatalog : IDisposable
             var relative = System.IO.Path.GetRelativePath(_dataRoot, info.FullName).Replace('\\', '/');
             if (Classify(relative) is not { } place)
             {
+                if (IsSpecHistory(relative)) specFiles.Add((relative, info));
                 var category = OtherCategory(relative);
                 var (count, bytes) = usage.GetValueOrDefault(category);
                 usage[category] = (count + 1, bytes + info.Length);
@@ -358,9 +366,10 @@ public sealed class MarketCatalog : IDisposable
                 files--;
                 continue; // удалён во время обхода (срок журнала, перенос пересборки) — следующая проверка не увидит
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException and not SqliteException)
             {
-                // Файл занят или недоступен: прежняя запись каталога остаётся, следующая проверка попробует снова.
+                // Файл занят, недоступен или не разбирается: прежняя запись каталога остаётся, остальные файлы
+                // проверяются дальше, следующая проверка попробует снова.
                 seen.Add(relative);
                 problems.Add($"{relative}: не прочитан ({e.Message})");
                 continue;
@@ -370,6 +379,8 @@ public sealed class MarketCatalog : IDisposable
             if (entry is null) entry = old!;
             if (entry.Problem is { } problem) problems.Add($"{relative}: {problem}");
         }
+
+        LoadSpecs(specFiles, full, problems, cancel);
 
         var removed = 0;
         foreach (var path in known.Keys.Where(p => !seen.Contains(p)).ToList())
@@ -408,9 +419,10 @@ public sealed class MarketCatalog : IDisposable
     }
 
     /// <summary>
-    /// Проверка одного файла. <see langword="null"/> — ничего не изменилось. Закрытый день получает SHA-256 один раз;
-    /// полная проверка сверяет его заново: не совпал при том же размере и времени — файл изменился после закрытия дня
-    /// (ожидаемый хэш остаётся прежним, проблема видна, пока файл не станет прежним).
+    /// Проверка одного файла. <see langword="null"/> — ничего не изменилось. Закрытый день получает SHA-256 один раз, это
+    /// образец. Файлы рынка только растут (поздние события, пересборка спереди), поэтому рост закрытого дня принимается
+    /// и образец обновляется; файл того же размера с другим SHA-256 или ставший короче — проблема, образец остаётся
+    /// прежним, и проблема видна, пока файл не станет прежним.
     /// </summary>
     private CatalogFile? Check(
         FileInfo info,
@@ -425,52 +437,66 @@ public sealed class MarketCatalog : IDisposable
         ref int hashed,
         CancellationToken cancel)
     {
+        // Размер и время — с диска, а не из обхода папки: у файла, в который пишут, Windows отдаёт в списке папки старые.
+        info.Refresh();
         var bytes = info.Length;
         var modified = info.LastWriteTimeUtc;
         var changed = old is null || old.Bytes != bytes || old.ModifiedUtc != modified;
         var closed = place.Day < today && now - modified >= CloseAfter;
-        var needHash = closed && (changed || full || old!.Sha256 is null);
-        if (!changed && !full && !needHash && old!.Closed == closed) return null;
+        var baseline = old?.Sha256;
+        if (!changed && !full && !(closed && baseline is null) && old!.Closed == closed) return null;
 
         progress?.Report($"проверяю {relative}…");
         var head = changed || full ? Head(info.FullName) : old!.Head;
         var resume = !full && old is not null && old.Bytes <= bytes && old.Head is not null && old.Head == head ? old : null;
-        var (blocks, records, valid, length, first, last, problem) = Scan(info.FullName, place, resume);
+        var (blocks, records, valid, length, first, last, problem) = Scan(info.FullName, place, resume, cancel);
         scanned++;
-        string? sha = old?.Sha256;
-        if (needHash)
-        {
-            cancel.ThrowIfCancellationRequested();
-            progress?.Report($"считаю SHA-256 {relative}…");
-            var actual = Hash(info.FullName, cancel);
-            hashed++;
-            if (!changed && old!.Sha256 is { } expected && expected != actual) problem ??= "содержимое изменилось после закрытия дня (SHA-256 не совпал)";
-            else sha = actual;
-        }
-        else if (changed)
-        {
-            sha = null;
-        }
-
         if (problem is not null && SegmentReader.IsUnfinished(problem))
         {
             // Последний блок ещё в пути на диск — у файла, в который пишут, это не ошибка.
             problem = closed ? $"повреждённый хвост {length - valid} байт ({problem})" : null;
         }
+        else if (problem is not null && valid == 0 && !closed && bytes < 4096)
+        {
+            problem = null; // файл только что создан, заголовок ещё в пути на диск
+        }
+
+        var sha = baseline;
+        string? hashProblem = null;
+        if (baseline is not null && changed && bytes < old!.Bytes)
+        {
+            hashProblem = $"закрытый день стал короче: {old.Bytes} → {bytes} байт (SHA-256 закрытия сохранён)";
+        }
+        else if (closed && (baseline is null || changed || full))
+        {
+            progress?.Report($"считаю SHA-256 {relative}…");
+            var actual = Hash(info.FullName, full ? 0 : RegularHashBytesPerSecond, cancel);
+            hashed++;
+            if (baseline is not null && bytes <= old!.Bytes && actual != baseline) hashProblem = "содержимое закрытого дня изменилось (SHA-256 не совпал)";
+            else sha = actual;
+        }
+
+        if (hashProblem is not null) problem = problem is null ? hashProblem : $"{hashProblem}; {problem}";
+        List<CatalogGap>? gaps = null;
+        if (place.Kind == CatalogKind.Events && (changed || full))
+        {
+            (gaps, var gapProblem) = ReadGaps(info.FullName, place, cancel);
+            if (gapProblem is not null) problem = problem is null ? gapProblem : $"{problem}; {gapProblem}";
+        }
 
         var entry = new CatalogFile(
             relative, place.Kind, place.Instrument, place.Day, place.Variant, CatalogSource.Recorded,
             bytes, modified, blocks, records, valid, first, last, problem, closed, sha, now, head);
-        Save(entry, place.Kind == CatalogKind.Events && (changed || full) ? ReadGaps(info.FullName, place) : null);
+        Save(entry, gaps);
         return entry;
     }
 
-    private static (int Blocks, long Records, long Valid, long Length, long? First, long? Last, string? Problem) Scan(string path, Place place, CatalogFile? resume)
+    private static (int Blocks, long Records, long Valid, long Length, long? First, long? Last, string? Problem) Scan(string path, Place place, CatalogFile? resume, CancellationToken cancel)
     {
         if (place.Kind == CatalogKind.Journal)
         {
             var previous = resume is null ? null : new JournalScan(path, place.Instrument, place.Day, resume.Blocks, resume.Records, resume.ValidLength, resume.Bytes, resume.FirstTimeUs, resume.LastTimeUs, null);
-            var scan = RawJournalReader.Scan(path, previous);
+            var scan = RawJournalReader.Scan(path, previous, cancel);
             var problem = scan.Problem;
             if (scan.ValidLength > 0 && (scan.Instrument != place.Instrument || scan.Day != place.Day)) problem = $"заголовок ({scan.Instrument}, {scan.Day:yyyy-MM-dd}) не совпадает с местом файла";
             return (scan.Blocks, scan.Records, scan.ValidLength, scan.FileLength, scan.FirstTimeUs, scan.LastTimeUs, problem);
@@ -479,7 +505,7 @@ public sealed class MarketCatalog : IDisposable
         {
             var header = new SegmentHeader(ToSegmentKind(place.Kind), place.Instrument, place.Day, place.Variant);
             var previous = resume is null ? null : new SegmentScan(path, header, resume.Blocks, resume.Records, resume.ValidLength, resume.Bytes, resume.FirstTimeUs, resume.LastTimeUs, null);
-            var scan = SegmentReader.Scan(path, previous);
+            var scan = SegmentReader.Scan(path, previous, cancel);
             var problem = scan.Problem;
             if (scan.ValidLength > 0 && scan.Header != header) problem = $"заголовок ({scan.Header.Kind}, {scan.Header.Instrument}, {scan.Header.Day:yyyy-MM-dd}, «{scan.Header.Variant}») не совпадает с местом файла";
             return (scan.Blocks, scan.Records, scan.ValidLength, scan.FileLength, scan.FirstTimeUs, scan.LastTimeUs, problem);
@@ -504,17 +530,31 @@ public sealed class MarketCatalog : IDisposable
         return Convert.ToHexStringLower(SHA256.HashData(buffer));
     }
 
-    /// <summary>SHA-256 файла кусками по 1 МБ: день журнала — больше гигабайта, остановка записи не ждёт конца.</summary>
-    private static string Hash(string path, CancellationToken cancel)
+    /// <summary>Обычная проверка читает для SHA-256 не быстрее этого: диск остаётся живой записи (вчерашний журнал — гигабайт).</summary>
+    public const long RegularHashBytesPerSecond = 64L << 20;
+
+    /// <summary>
+    /// SHA-256 файла кусками по 1 МБ: остановка записи не ждёт конца большого файла. <paramref name="bytesPerSecond"/> &gt; 0 —
+    /// не быстрее этого.
+    /// </summary>
+    private static string Hash(string path, long bytesPerSecond, CancellationToken cancel)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[1 << 20];
+        var started = Stopwatch.GetTimestamp();
+        long total = 0;
         int read;
         while ((read = stream.Read(buffer)) > 0)
         {
             cancel.ThrowIfCancellationRequested();
             hash.AppendData(buffer, 0, read);
+            total += read;
+            if (bytesPerSecond > 0)
+            {
+                var ahead = TimeSpan.FromSeconds((double)total / bytesPerSecond) - Stopwatch.GetElapsedTime(started);
+                if (ahead > TimeSpan.Zero && cancel.WaitHandle.WaitOne(ahead)) cancel.ThrowIfCancellationRequested();
+            }
         }
 
         return Convert.ToHexStringLower(hash.GetHashAndReset());
@@ -524,13 +564,15 @@ public sealed class MarketCatalog : IDisposable
     /// Интервалы из отметок качества файла событий (кроме «норма» и ошибок разбора). Открытая и закрытая отметка одного
     /// интервала (тот же поток, состояние и начало) склеиваются: остаётся закрытая.
     /// </summary>
-    private static List<CatalogGap> ReadGaps(string path, Place place)
+    private static (List<CatalogGap> Gaps, string? Problem) ReadGaps(string path, Place place, CancellationToken cancel)
     {
         var gaps = new Dictionary<(string, StreamState, long), CatalogGap>();
+        string? problem = null;
         try
         {
             foreach (var e in SegmentReader.ReadEvents(path))
             {
+                cancel.ThrowIfCancellationRequested();
                 if (e is not QualityEvent q || q.State == StreamState.Normal || (q.Meta.Flags & EventFlags.ParseError) != 0) continue;
                 var key = (q.Stream.ToString(), q.State, q.FromUs);
                 if (gaps.TryGetValue(key, out var known) && known.ToUs is not null && q.ToUs is null) continue;
@@ -539,10 +581,15 @@ public sealed class MarketCatalog : IDisposable
         }
         catch (InvalidDataException)
         {
-            // Файл не того вида или испорчен — это уже проблема файла.
+            // Испорченный блок — это уже проблема файла (Scan); интервалы до него прочитаны.
+        }
+        catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException and not IOException and not UnauthorizedAccessException)
+        {
+            // Блок цел (CRC), но запись не разбирается: файл другой версии программы или ошибка разбора. Интервалы до неё есть.
+            problem = $"отметки качества не разбираются ({e.GetType().Name}: {e.Message})";
         }
 
-        return [.. gaps.Values];
+        return ([.. gaps.Values], problem);
     }
 
     private void Save(CatalogFile entry, List<CatalogGap>? gaps)
@@ -649,44 +696,90 @@ public sealed class MarketCatalog : IDisposable
         }
     }
 
-    /// <summary>
-    /// Версия спецификации инструмента (запись видит её при запуске сессии). Хранятся все версии: старые дни
-    /// читаются в своём масштабе цены и после смены шага у биржи.
-    /// </summary>
-    public void RecordSpec(InstrumentSpec spec)
-    {
-        ArgumentNullException.ThrowIfNull(spec);
-        lock (_gate)
-        {
-            try
-            {
-                Execute(_connection, """
-                    INSERT OR IGNORE INTO specs(instrument, version, valid_from_us, json, seen) VALUES($i, $v, $from, $json, $seen);
-                    """,
-                    null,
-                    ("$i", spec.Id.ToString()),
-                    ("$v", spec.SpecVersion),
-                    ("$from", spec.ValidFromUs),
-                    ("$json", CanonicalJson.SerializeInstrument(spec)),
-                    ("$seen", _time.GetUtcNow().UtcDateTime.Ticks));
-            }
-            catch (SqliteException e)
-            {
-                throw new IOException($"каталог {FileName}: {e.Message}", e);
-            }
-        }
-    }
-
-    /// <summary>Все известные версии спецификации инструмента, по возрастанию.</summary>
+    /// <summary>Все известные версии спецификации инструмента (из <see cref="SpecHistory"/>), по возрастанию версии.</summary>
     public IReadOnlyList<InstrumentSpec> Specs(InstrumentId instrument)
     {
         lock (_gate)
         {
-            using var command = Command(_connection, "SELECT json FROM specs WHERE instrument = $i ORDER BY version;", null, ("$i", instrument.ToString()));
+            using var command = Command(_connection, "SELECT json FROM specs WHERE instrument = $i ORDER BY version, valid_from_us, path, line;", null, ("$i", instrument.ToString()));
             using var reader = command.ExecuteReader();
             var specs = new List<InstrumentSpec>();
             while (reader.Read()) specs.Add(CanonicalJson.DeserializeInstrument(reader.GetString(0)));
             return specs;
+        }
+    }
+
+    private static bool IsSpecHistory(string relative)
+    {
+        var parts = relative.Split('/');
+        return parts.Length == 4 && parts[3] == SpecHistory.FileName && !parts[0].StartsWith('.');
+    }
+
+    /// <summary>
+    /// Таблица <c>specs</c> — проекция файлов <see cref="SpecHistory"/>: файл перечитывается, когда изменился (или при
+    /// полной проверке); версии пропавшего файла уходят.
+    /// </summary>
+    private void LoadSpecs(List<(string Relative, FileInfo Info)> specFiles, bool full, List<string> problems, CancellationToken cancel)
+    {
+        var present = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (relative, info) in specFiles)
+        {
+            cancel.ThrowIfCancellationRequested();
+            present.Add(relative);
+            info.Refresh();
+            var stamp = $"{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+            var key = "specs:" + relative;
+            if (!full && Scalar(_connection, "SELECT value FROM meta WHERE key = $k;", null, ("$k", key)) as string == stamp) continue;
+            IReadOnlyList<InstrumentSpec> specs;
+            int bad;
+            try
+            {
+                (specs, bad) = SpecHistory.Read(info.FullName);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                problems.Add($"{relative}: не прочитан ({e.Message})");
+                continue;
+            }
+
+            if (bad > 0) problems.Add($"{relative}: строк не разобрано {bad}");
+            using var transaction = _connection.BeginTransaction();
+            Execute(_connection, "DELETE FROM specs WHERE path = $p;", transaction, ("$p", relative));
+            for (var i = 0; i < specs.Count; i++)
+            {
+                Execute(_connection, """
+                    INSERT INTO specs(path, line, instrument, version, valid_from_us, json) VALUES($p, $l, $i, $v, $from, $json);
+                    """,
+                    transaction,
+                    ("$p", relative),
+                    ("$l", i),
+                    ("$i", specs[i].Id.ToString()),
+                    ("$v", specs[i].SpecVersion),
+                    ("$from", specs[i].ValidFromUs),
+                    ("$json", CanonicalJson.SerializeInstrument(specs[i])));
+            }
+
+            Execute(_connection, "INSERT INTO meta(key, value) VALUES($k, $v) ON CONFLICT(key) DO UPDATE SET value = excluded.value;", transaction, ("$k", key), ("$v", stamp));
+            transaction.Commit();
+        }
+
+        using (var command = Command(_connection, "SELECT DISTINCT path FROM specs;", null))
+        using (var reader = command.ExecuteReader())
+        {
+            var gone = new List<string>();
+            while (reader.Read())
+            {
+                if (!present.Contains(reader.GetString(0))) gone.Add(reader.GetString(0));
+            }
+
+            reader.Close();
+            foreach (var path in gone)
+            {
+                using var transaction = _connection.BeginTransaction();
+                Execute(_connection, "DELETE FROM specs WHERE path = $p;", transaction, ("$p", path));
+                Execute(_connection, "DELETE FROM meta WHERE key = $k;", transaction, ("$k", "specs:" + path));
+                transaction.Commit();
+            }
         }
     }
 
@@ -816,7 +909,7 @@ public sealed class MarketCatalog : IDisposable
             "fixtures" => CatalogCategory.Fixtures,
             "tmp" => CatalogCategory.Temp,
             ".rebuild" => CatalogCategory.Rebuild,
-            _ when parts.Length == 4 && name == "instrument.json" => CatalogCategory.Instruments,
+            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName) => CatalogCategory.Instruments,
             _ when parts.Length == 4 && name == "rebuild.json" => CatalogCategory.Rebuild,
             _ => CatalogCategory.Other,
         };

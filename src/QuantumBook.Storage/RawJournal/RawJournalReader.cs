@@ -33,13 +33,13 @@ public static class RawJournalReader
     /// Проверка с продолжением: <paramref name="resume"/> — прошлый итог того же файла; проверяются только блоки после
     /// его конца. Если там не начало целого блока (файл заменён или укорочен) — весь файл заново.
     /// </summary>
-    public static JournalScan Scan(string path, JournalScan? resume)
+    public static JournalScan Scan(string path, JournalScan? resume, CancellationToken cancel = default)
     {
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
-        return Scan(file, path, resume);
+        return Scan(file, path, resume, cancel);
     }
 
-    internal static JournalScan Scan(Stream file, string path, JournalScan? resume = null)
+    internal static JournalScan Scan(Stream file, string path, JournalScan? resume = null, CancellationToken cancel = default)
     {
         var length = file.Length;
         var start = new byte[Math.Min(length, 4096)];
@@ -49,16 +49,16 @@ public static class RawJournalReader
 
         var fresh = new JournalScan(path, id, day, 0, 0, headerLength, length, null, null, null);
         var from = resume is { Blocks: > 0 } r && r.Instrument == id && r.Day == day && r.ValidLength > headerLength && r.ValidLength <= length ? r : fresh;
-        var scan = Continue(file, path, length, from);
+        var scan = Continue(file, path, length, from, cancel);
         if (from != fresh && scan.ValidLength == from.ValidLength && scan.Problem is { } problem && !Segments.SegmentReader.IsUnfinished(problem))
         {
-            scan = Continue(file, path, length, fresh);
+            scan = Continue(file, path, length, fresh, cancel);
         }
 
         return scan;
     }
 
-    private static JournalScan Continue(Stream file, string path, long length, JournalScan from)
+    private static JournalScan Continue(Stream file, string path, long length, JournalScan from, CancellationToken cancel)
     {
         var blocks = from.Blocks;
         var records = from.Records;
@@ -70,6 +70,7 @@ public static class RawJournalReader
         byte[] data = [];
         while (position < length)
         {
+            cancel.ThrowIfCancellationRequested();
             if (length - position < RawJournalFormat.BlockHeaderSize)
             {
                 problem = Segments.SegmentReader.UnfinishedHeader;

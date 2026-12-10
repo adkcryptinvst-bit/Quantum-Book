@@ -21,9 +21,10 @@ public static class SegmentReader
     /// <summary>
     /// Проверка с продолжением: <paramref name="resume"/> — прошлый итог того же файла. Файлы только дописываются, поэтому
     /// проверяются лишь новые блоки после его конца. Если там не начало целого блока (файл заменён или укорочен) —
-    /// файл проверяется заново целиком.
+    /// файл проверяется заново целиком. <paramref name="cancel"/> проверяется на каждом блоке: остановка записи не ждёт
+    /// конца большого файла.
     /// </summary>
-    public static SegmentScan Scan(string path, SegmentScan? resume)
+    public static SegmentScan Scan(string path, SegmentScan? resume, CancellationToken cancel = default)
     {
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
         var length = file.Length;
@@ -34,10 +35,10 @@ public static class SegmentReader
 
         var from = new SegmentScan(path, header, 0, 0, headerLength, length, null, null, null);
         if (resume is { Blocks: > 0 } r && r.Header == header && r.ValidLength > headerLength && r.ValidLength <= length) from = r;
-        var scan = Continue(file, path, length, from);
+        var scan = Continue(file, path, length, from, cancel);
         if (from.ValidLength > headerLength && scan.ValidLength == from.ValidLength && scan.Problem is { } problem && !IsUnfinished(problem))
         {
-            scan = Continue(file, path, length, new SegmentScan(path, header, 0, 0, headerLength, length, null, null, null));
+            scan = Continue(file, path, length, new SegmentScan(path, header, 0, 0, headerLength, length, null, null, null), cancel);
         }
 
         return scan;
@@ -49,7 +50,7 @@ public static class SegmentReader
     internal const string UnfinishedHeader = "незаконченный заголовок блока";
     internal const string UnfinishedBlock = "незаконченный блок";
 
-    private static SegmentScan Continue(FileStream file, string path, long length, SegmentScan from)
+    private static SegmentScan Continue(FileStream file, string path, long length, SegmentScan from, CancellationToken cancel)
     {
         var blocks = from.Blocks;
         var records = from.Records;
@@ -61,6 +62,7 @@ public static class SegmentReader
         byte[] data = [];
         while (position < length)
         {
+            cancel.ThrowIfCancellationRequested();
             if (length - position < SegmentFormat.BlockHeaderSize)
             {
                 problem = UnfinishedHeader;
