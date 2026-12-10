@@ -258,14 +258,14 @@ public sealed class MarketHost : IAsyncDisposable
     /// <summary>Календарь окна «Данные» по каталогу; каталога ещё нет (первая проверка через 2 минуты) — <see langword="null"/>.</summary>
     public (CalendarView View, IReadOnlyList<RemovedFile> Removals)? Calendar(DateOnly from, DateOnly to)
     {
-        if (Volatile.Read(ref _shown) is not { } catalog) return null;
+        if (Volatile.Read(ref _shown) is not { Rebuilding: false } catalog) return null; // собирается заново — неполон
         return (DataCalendar.Build(catalog, Instruments, from, to, DateTime.UtcNow), catalog.RecentRemovals(10));
     }
 
     /// <summary>День инструмента подробно и путь отчёта полноты за него (если есть).</summary>
     public (DayView View, string? Report)? Day(InstrumentId instrument, DateOnly day)
     {
-        if (Volatile.Read(ref _shown) is not { } catalog) return null;
+        if (Volatile.Read(ref _shown) is not { Rebuilding: false } catalog) return null; // собирается заново — неполон
         var report = ArchiveBackfill.ReportPath(Path.Combine(_logs, "reports"), instrument, day);
         return (DataCalendar.Day(catalog, instrument, day, DateTime.UtcNow), File.Exists(report) ? report : null);
     }

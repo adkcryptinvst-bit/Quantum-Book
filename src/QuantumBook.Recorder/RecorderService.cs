@@ -61,6 +61,8 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
         };
     }
 
+    private const string CatalogNotReady = "каталог хранилища ещё не проверен (первая проверка — через 2 минуты после запуска записи) или собирается заново";
+
     /// <summary>Самый длинный календарь за один запрос (окно просит месяц).</summary>
     public const int MaxCalendarDays = 62;
 
@@ -75,7 +77,7 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
         {
             return _host.Calendar(from, to) is { } calendar
                 ? new RecorderResponse { Ok = true, Calendar = calendar.View, Removals = calendar.Removals }
-                : RecorderResponse.Fail("каталог хранилища ещё не проверен: первая проверка — через 2 минуты после запуска записи");
+                : RecorderResponse.Fail(CatalogNotReady);
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
         {
@@ -95,7 +97,7 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
         {
             return _host.Day(instrument, day) is { } view
                 ? new RecorderResponse { Ok = true, DayView = view.View, Report = view.Report }
-                : RecorderResponse.Fail("каталог хранилища ещё не проверен: первая проверка — через 2 минуты после запуска записи");
+                : RecorderResponse.Fail(CatalogNotReady);
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
         {

@@ -178,6 +178,11 @@ public sealed class MarketCatalog : IDisposable
     /// <summary>Что пришлось исправить при открытии или проверке (испорченный каталог отложен и собирается заново).</summary>
     public string? Recovered { get; private set; }
 
+    /// <summary>Каталог испортился во время проверки и собирается заново по файлам: до конца проверки он неполон.</summary>
+    public bool Rebuilding => Volatile.Read(ref _rebuilding);
+
+    private bool _rebuilding;
+
     /// <summary>Итог на момент последней проверки.</summary>
     public CatalogSummary Summary => Volatile.Read(ref _summary);
 
@@ -241,6 +246,7 @@ public sealed class MarketCatalog : IDisposable
             if (version == 0) CreateSchema(connection);
             else if (version == 2) MigrateFrom2(connection);
             else if (version != SchemaVersion) throw new InvalidDataException($"версия каталога {version}, программа знает {SchemaVersion}");
+            else AddMissingColumns(connection);
             return connection;
         }
         catch
@@ -349,6 +355,20 @@ public sealed class MarketCatalog : IDisposable
         transaction.Commit();
     }
 
+    /// <summary>
+    /// Версия 3 у пробной сборки PR 4А.9а была без столбца <c>gaps.at_us</c>: недостающие столбцы версии 3 добавляются на
+    /// месте (повторный запуск ничего не меняет).
+    /// </summary>
+    private static void AddMissingColumns(SqliteConnection connection)
+    {
+        (string Table, string Column)[] columns = [("files", "missing"), ("files", "holes_known"), ("gaps", "at_us")];
+        foreach (var (table, column) in columns)
+        {
+            using var command = Command(connection, $"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = $c;", null, ("$c", column));
+            if (Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) == 0) Execute(connection, $"ALTER TABLE {table} ADD COLUMN {column} INTEGER;", null);
+        }
+    }
+
     /// <summary>Каталог не читается как база этой версии — его можно только отложить и собрать заново.</summary>
     private static bool IsDamaged(Exception e)
         => e is InvalidDataException || e is SqliteException { SqliteErrorCode: 11 or 26 };
@@ -384,8 +404,16 @@ public sealed class MarketCatalog : IDisposable
             catch (SqliteException e) when (IsDamaged(e))
             {
                 // Каталог испортился во время работы: откладываем и собираем заново по файлам.
-                Reopen(e.Message);
-                return RefreshCore(full: true, progress, cancel);
+                Volatile.Write(ref _rebuilding, true);
+                try
+                {
+                    Reopen(e.Message);
+                    return RefreshCore(full: true, progress, cancel);
+                }
+                finally
+                {
+                    Volatile.Write(ref _rebuilding, false);
+                }
             }
             catch (SqliteException e)
             {
@@ -585,20 +613,21 @@ public sealed class MarketCatalog : IDisposable
         var sha = baseline;
         long? shaBytes = baseline is null ? null : old!.ShaBytes ?? old.Bytes;
         string? hashProblem = null;
+        // Вернувшийся пропавший файл сверяется с образцом, пока не совпадёт: «вернулся» держится в проблеме файла.
+        var returned = baseline is not null && (old!.MissingSinceUtc is not null || old.Problem is { } was && (was.Contains(ReturnedPending, StringComparison.Ordinal) || was.Contains(ReturnedMismatch, StringComparison.Ordinal)));
         if (shaBytes is { } sampled && bytes < sampled)
         {
             hashProblem = $"закрытый день стал короче: {sampled} → {bytes} байт (SHA-256 закрытия сохранён)";
         }
-        else if (closed && (baseline is null || changed || full || !old!.Closed))
+        else if (closed && (baseline is null || changed || full || !old!.Closed || returned))
         {
             progress?.Report($"считаю SHA-256 {relative}…");
-            var actual = Hash(info.FullName, full ? 0 : RegularHashBytesPerSecond, cancel);
+            var (actual, prefix) = HashWithPrefix(info.FullName, full ? 0 : RegularHashBytesPerSecond, returned && bytes > shaBytes ? shaBytes!.Value : null, cancel);
             hashed++;
-            if (old?.MissingSinceUtc is not null && baseline is not null && bytes > shaBytes
-                && Hash(info.FullName, full ? 0 : RegularHashBytesPerSecond, cancel, shaBytes.Value) != baseline)
+            if (prefix is not null && prefix != baseline)
             {
                 // Вернулся больше образца: начало файла (размер образца) должно совпасть с образцом.
-                hashProblem = "вернувшийся файл закрытого дня не совпал с образцом SHA-256 (начало файла другое)";
+                hashProblem = ReturnedMismatch;
             }
             else if (baseline is null || bytes > shaBytes)
             {
@@ -609,6 +638,10 @@ public sealed class MarketCatalog : IDisposable
             {
                 hashProblem = "содержимое закрытого дня изменилось (SHA-256 не совпал)";
             }
+        }
+        else if (returned)
+        {
+            hashProblem = ReturnedPending; // файл ещё «свежий»: сверка с образцом — когда остынет
         }
         else if (baseline is not null && bytes == shaBytes && old!.Problem is { } previous && previous.Contains("SHA-256 не совпал", StringComparison.Ordinal))
         {
@@ -678,19 +711,33 @@ public sealed class MarketCatalog : IDisposable
     /// SHA-256 файла кусками по 1 МБ: остановка записи не ждёт конца большого файла. <paramref name="bytesPerSecond"/> &gt; 0 —
     /// не быстрее этого.
     /// </summary>
-    /// <param name="limit">Сколько первых байт файла (для сверки начала с образцом); по умолчанию — весь файл.</param>
-    private static string Hash(string path, long bytesPerSecond, CancellationToken cancel, long limit = long.MaxValue)
+    private const string ReturnedPending = "вернулся после пропажи: сверка с образцом SHA-256 — когда файл 10 мин не будет меняться";
+    private const string ReturnedMismatch = "вернувшийся файл закрытого дня не совпал с образцом SHA-256 (начало файла другое)";
+
+    private static string Hash(string path, long bytesPerSecond, CancellationToken cancel) => HashWithPrefix(path, bytesPerSecond, null, cancel).Full;
+
+    /// <summary>SHA-256 файла и, за тот же проход, его первых <paramref name="prefix"/> байт (сверка начала с образцом).</summary>
+    private static (string Full, string? Prefix) HashWithPrefix(string path, long bytesPerSecond, long? prefix, CancellationToken cancel)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var head = prefix is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        string? prefixHash = null;
         var buffer = new byte[1 << 20];
         var started = Stopwatch.GetTimestamp();
         long total = 0;
         int read;
-        while (total < limit && (read = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, limit - total))) > 0)
+        while ((read = stream.Read(buffer)) > 0)
         {
             cancel.ThrowIfCancellationRequested();
             hash.AppendData(buffer, 0, read);
+            if (head is not null && prefixHash is null)
+            {
+                var take = (int)Math.Min(read, prefix!.Value - total);
+                head.AppendData(buffer, 0, take);
+                if (total + take == prefix.Value) prefixHash = Convert.ToHexStringLower(head.GetHashAndReset());
+            }
+
             total += read;
             if (bytesPerSecond > 0)
             {
@@ -699,7 +746,7 @@ public sealed class MarketCatalog : IDisposable
             }
         }
 
-        return Convert.ToHexStringLower(hash.GetHashAndReset());
+        return (Convert.ToHexStringLower(hash.GetHashAndReset()), prefixHash);
     }
 
     /// <summary>
@@ -845,7 +892,7 @@ public sealed class MarketCatalog : IDisposable
                 var days = new CatalogDays(
                     Files(instrument, from, to, withMissing: true),
                     Holes(instrument, from, to),
-                    Gaps(instrument, marksFrom, to),
+                    Gaps(instrument, marksFrom, to.AddDays(1)), // отметка, закрытая после полуночи, лежит в файле следующего дня
                     Completeness(instrument, from, to),
                     Removed(instrument, from, to));
                 transaction.Commit();

@@ -131,8 +131,8 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
 
     /// <summary>
     /// Закрывает отметки простоя потоков (<see cref="BeginLiveSession"/>) на времени первых данных этого запуска: сделки —
-    /// первая сделка, стакан — первый снимок книги, события — подключение потока. Данные пришли раньше последних старых
-    /// (повтор после перезапуска) — простоя не было: отметка закрывается нулевой и «восстановлена».
+    /// первая сделка, стакан — первый снимок книги, события — подключение потока. Время закрытия — и время записи
+    /// отметки: она ложится в файл дня возобновления.
     /// </summary>
     private void EndDowntime(Func<StreamKey, bool> match, long timeUs)
     {
@@ -142,8 +142,10 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
             foreach (var (key, mark) in _downtime)
             {
                 if (!match(key)) continue;
-                var to = Math.Max(timeUs, mark.FromUs);
-                (closed ??= []).Add(mark with { Meta = new EventMeta(to, null, to, 0, EventSource.Derived), ToUs = to, Recovered = to == mark.FromUs });
+                // Перезапуск — всегда простой: книга неизвестна до нового снимка. Данные раньше последних старых (часы ПК
+                // впереди биржи) — простой хотя бы в 1 мкс, чтобы день не выглядел полным.
+                var to = Math.Max(timeUs, mark.FromUs + 1);
+                (closed ??= []).Add(mark with { Meta = new EventMeta(to, null, to, 0, EventSource.Derived), ToUs = to });
             }
 
             foreach (var q in closed ?? []) _downtime.Remove(q.Stream);

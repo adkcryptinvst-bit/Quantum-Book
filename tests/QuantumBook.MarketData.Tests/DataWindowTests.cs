@@ -709,14 +709,23 @@ public sealed class DataWindowTests : IDisposable
     }
 
     [Fact]
-    public void Прошлый_день_до_проверки_каталога_после_полуночи_судится_по_проверке()
+    public void Непроверенное_каталогом_время_не_полное()
     {
         Segment(SegmentKind.Book, "diff", Day, [Us(Day, 0), Us(Day, 86_279)]); // данные до 23:57:59
         var checkedAt = new DateTimeOffset(2026, 12, 2, 23, 58, 0, TimeSpan.Zero);
         using var catalog = MarketCatalog.Open(_root, new Clock(checkedAt));
         catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+
+        // Первые минуты после полуночи: конец вчерашнего дня каталог ещё не видел.
         var cell = DataCalendar.Build(catalog, [Btc], Day, Day, checkedAt.AddMinutes(7).UtcDateTime).Rows.Single(r => r.Stream == DataKind.Book).Cells.Single();
-        Assert.Equal((DayState.Full, false, "пропусков нет до последней проверки каталога"), (cell.State, cell.Live, cell.Text));
+        Assert.Equal((DayState.Partial, false, 120 * S), (cell.State, cell.Live, cell.MissingUs));
+        Assert.Equal("книга неизвестна 2 мин 0 с за день: 23:58:00–24:00:00 каталог ещё не проверял это время (последняя проверка 02.12 23:58 UTC)", cell.Text);
+
+        // До проверки: сегодня полный до последней проверки; завтра, которое каталог ещё не видел, — не полное.
+        var during = DataCalendar.Build(catalog, [Btc], Day, Day, checkedAt.AddMinutes(1).UtcDateTime).Rows.Single(r => r.Stream == DataKind.Book).Cells.Single();
+        Assert.Equal((DayState.Full, true, "день идёт; пропусков нет до последней проверки каталога"), (during.State, during.Live, during.Text));
+        var next = DataCalendar.Build(catalog, [Btc], Day.AddDays(1), Day.AddDays(1), checkedAt.AddMinutes(7).UtcDateTime).Rows.Single(r => r.Stream == DataKind.Book).Cells.Single();
+        Assert.Equal(DayState.NoData, next.State); // файла нет — «нет данных», не «полный»
     }
 
     [Fact]
@@ -817,6 +826,144 @@ public sealed class DataWindowTests : IDisposable
 
         await stop.CancelAsync();
         await refresher;
+    }
+
+    // ---------- Замечания независимого обзора (раунд 2) ----------
+
+    [Fact]
+    public async Task Каталог_версии_3_без_столбца_отметок_дополняется_на_месте()
+    {
+        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 0)]);
+        using (var catalog = MarketCatalog.Open(_root, new Clock(Now)))
+        {
+            catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        }
+
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={MarketCatalog.PathOf(_root)};Pooling=false"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "ALTER TABLE gaps DROP COLUMN at_us;"; // пробная сборка PR: версия 3 без этого столбца
+            command.ExecuteNonQuery();
+        }
+
+        using (var catalog = MarketCatalog.Open(_root, new Clock(Now)))
+        {
+            Assert.Null(catalog.Recovered);
+            await using (var store = new MarketStore(_root, Btc))
+            {
+                store.Publish(Q(new StreamKey(Btc, "trade", "agg"), StreamState.Gap, Us(Day, 10), Us(Day, 20), "пропуск"));
+            }
+
+            Assert.Empty(catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken).Problems);
+            Assert.Equal(Us(Day, 20), catalog.Gaps(Btc, Day, Day).Single().AtUs);
+        }
+    }
+
+    [Fact]
+    public void Вернувшийся_не_тем_файл_остаётся_проблемой_и_после_полной_проверки_и_свежий_ждёт_сверки()
+    {
+        var path = Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 0)], [Us(Day, 1)]);
+        Age(Old);
+        var clock = new Clock(Now);
+        using var catalog = MarketCatalog.Open(_root, clock);
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var original = File.ReadAllBytes(path);
+        File.Delete(path);
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+
+        // Вернулся «свежим» (только что изменён): сверка с образцом — когда остынет; до того — проблема.
+        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 5)], [Us(Day, 1)], [Us(Day, 2)]);
+        File.SetLastWriteTimeUtc(path, Now.UtcDateTime);
+        Assert.Contains(catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken).Problems, p => p.Contains("вернулся после пропажи", StringComparison.Ordinal));
+
+        // Остыл: начало не совпало с образцом — проблема; полная проверка её не снимает.
+        clock.Now = Now.AddMinutes(30);
+        Assert.Contains(catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken).Problems, p => p.Contains("не совпал с образцом", StringComparison.Ordinal));
+        Assert.Contains(catalog.Refresh(full: true, cancel: TestContext.Current.CancellationToken).Problems, p => p.Contains("не совпал с образцом", StringComparison.Ordinal));
+        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 3)]); // и дальше растёт — всё равно сверяется с образцом
+        File.SetLastWriteTimeUtc(path, Old);
+        Assert.Contains(catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken).Problems, p => p.Contains("не совпал с образцом", StringComparison.Ordinal));
+
+        // Вернули прежний (из копии) — снова чисто.
+        File.WriteAllBytes(path, original);
+        File.SetLastWriteTimeUtc(path, Old.AddMinutes(-3));
+        Assert.Empty(catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken).Problems);
+        Assert.Empty(catalog.Refresh(full: true, cancel: TestContext.Current.CancellationToken).Problems);
+    }
+
+    [Fact]
+    public async Task Отметка_закрытая_после_полуночи_видна_закрытой_и_в_дне()
+    {
+        var next = Day.AddDays(1);
+        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 0), Us(Day, 86_399)]);
+        Segment(SegmentKind.Trades, "agg", next, [Us(next, 0), Us(next, 86_399)]);
+        var key = new StreamKey(Btc, "trade", "agg");
+        var lines = await DayAsync(Day, store =>
+        {
+            store.Publish(Q(key, StreamState.Gap, Us(Day, 86_395), null, "разрыв")); // открыт в 23:59:55
+            store.Publish(Q(key, StreamState.Gap, Us(Day, 86_395), Us(next, 5), "разрыв", recovered: true)); // догружен после полуночи
+        });
+
+        Assert.Equal((DayState.Full, 0L), (lines.Single(l => l.Stream == DataKind.Trades).Cell.State, lines.Single(l => l.Stream == DataKind.Trades).Cell.MissingUs));
+    }
+
+    [Fact]
+    public async Task Простой_потока_ликвидаций_закрывается_подключением_и_виден_целиком()
+    {
+        var liquidations = new StreamKey(Btc, "liquidation", "force");
+        await using (var store = new MarketStore(_root, Btc))
+        {
+            store.Publish(new FundingEvent { Instrument = Btc, Meta = new EventMeta(Us(Day, 0), Us(Day, 0), Us(Day, 0), 1, EventSource.Ws), Rate = 0.0001m });
+            store.Publish(new FundingEvent { Instrument = Btc, Meta = new EventMeta(Us(Day, 3600), Us(Day, 3600), Us(Day, 3600), 2, EventSource.Ws), Rate = 0.0001m });
+        }
+
+        await using (var store = new MarketStore(_root, Btc))
+        {
+            Assert.NotNull(store.BeginLiveSession([liquidations], Us(Day, 18_000)));
+            store.Publish(Q(liquidations, StreamState.Syncing, Us(Day, 18_000), null, "connected")); // подключение через 4 ч
+            store.Publish(new FundingEvent { Instrument = Btc, Meta = new EventMeta(Us(Day, 86_399), Us(Day, 86_399), Us(Day, 86_399), 3, EventSource.Ws), Rate = 0.0001m });
+        }
+
+        Age(Old);
+        using var catalog = MarketCatalog.Open(_root, new Clock(Now));
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var closed = catalog.Gaps(Btc, Day, Day).Single(g => g.ToUs is not null);
+        Assert.Equal((Us(Day, 3600), Us(Day, 18_000)), (closed.FromUs, closed.ToUs!.Value));
+        var events = DataCalendar.Day(catalog, Btc, Day, Now.UtcDateTime).Streams.Single(l => l.Stream == DataKind.Events);
+        Assert.Equal((DayState.Partial, 14_400 * S), (events.Cell.State, events.Cell.MissingUs));
+        Assert.Contains("запись не работала: запись была остановлена", events.Cell.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Перезапуск_при_часах_ПК_впереди_биржи_всё_равно_не_полный()
+    {
+        var bookKey = new StreamKey(Btc, "book", "diff");
+        var book = new L2Book();
+        book.Load([new PriceLevel(100, 5)], [new PriceLevel(101, 3)]);
+        await using (var store = new MarketStore(_root, Btc, options: OneBlock))
+        {
+            var listener = store.CreateBookListener(bookKey, () => book)!;
+            listener.OnBookReset(1, new EventMeta(Us(Day, 0), null, Us(Day, 0), 1, EventSource.Ws));
+            Change(listener, book, true, 100, 6, Us(Day, 3600), 2);
+            // Отметка качества по часам ПК — на 3 с позже последних данных книги.
+            store.Publish(Q(new StreamKey(Btc, "funding", "mark"), StreamState.Syncing, Us(Day, 3603), null, "connected"));
+        }
+
+        await using (var store = new MarketStore(_root, Btc, options: OneBlock))
+        {
+            Assert.Equal(Us(Day, 3603), store.BeginLiveSession([bookKey], Us(Day, 3602))!.LastUs);
+            var listener = store.CreateBookListener(bookKey, () => book)!;
+            listener.OnBookReset(2, new EventMeta(Us(Day, 3602), null, Us(Day, 3602), 3, EventSource.Ws)); // снимок через 2 с — «раньше» отметки
+            Change(listener, book, true, 100, 7, Us(Day, 86_399), 4);
+        }
+
+        Age(Old);
+        using var catalog = MarketCatalog.Open(_root, new Clock(Now));
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var line = DataCalendar.Day(catalog, Btc, Day, Now.UtcDateTime).Streams.Single(l => l.Stream == DataKind.Book);
+        Assert.Equal(DayState.Partial, line.Cell.State);
+        Assert.Contains("запись не работала", line.Cell.Text, StringComparison.Ordinal);
     }
 
     // ---------- Команды канала ----------

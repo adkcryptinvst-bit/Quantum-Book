@@ -89,6 +89,9 @@ public static class DataCalendar
     public const long EventsEdgeToleranceUs = 60_000_000;
 
     private const long DayUs = 86_400_000_000;
+
+    /// <summary>Причина отметки простоя записи (<see cref="Segments.MarketStore.BeginLiveSession"/>).</summary>
+    private const string DowntimePrefix = "запись не работала";
     private static readonly CultureInfo Russian = CultureInfo.GetCultureInfo("ru-RU");
 
     public static long DayStartUs(DateOnly day) => (day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc) - DateTime.UnixEpoch).Ticks / 10;
@@ -189,8 +192,15 @@ public static class DataCalendar
         // последнюю проверку каталога, данные позже неё каталог ещё не видел.
         var end = start + DayUs;
         var seen = checkedUtc is { } c ? (c - DateTime.UnixEpoch).Ticks / 10 : start;
+        var dayEnd = end;
         var open = live || seen < end;
         if (open) end = Math.Clamp(Math.Min(seen, (utcNow - DateTime.UnixEpoch).Ticks / 10), start, end);
+        // Прошлый день, конец которого каталог ещё не проверял (первые минуты после полуночи, долгая полная проверка),
+        // и сегодняшний, данных которого каталог ещё не видел, — не «полные»: непроверенное время — пропуск с причиной.
+        var notChecked = (!live && end < dayEnd) || (live && end == start)
+            ? new DaySpan(end, live ? Math.Max(end + 1, Math.Min(dayEnd, (utcNow - DateTime.UnixEpoch).Ticks / 10)) : dayEnd, SpanKind.Missing,
+                checkedUtc is { } at ? $"каталог ещё не проверял это время (последняя проверка {Local(at)} UTC)" : "каталог ещё не проверялся")
+            : null;
 
         var files = facts.Files.Where(f => f.Day == day && Matches(f, stream, variant)).ToList();
         var dayFiles = files.Select(f => new DayFile(f.Path, f.Bytes, f.Records, f.Source, f.Problem, f.MissingSinceUtc is not null)).ToList();
@@ -233,7 +243,7 @@ public static class DataCalendar
             return Result(DayState.Full, $"сырой журнал есть: {Gigabytes(bytes)} ГБ" + (live ? ", день идёт" : string.Empty));
         }
 
-        // Время без данных: края дня, дыры, отметки качества потока.
+        // Время без данных: края дня, дыры, отметки качества потока, непроверенное каталогом время.
         var missing = new List<DaySpan>();
         var covered = new List<DaySpan>();
         var filledSpans = new List<DaySpan>();
@@ -265,6 +275,7 @@ public static class DataCalendar
         if (fill is { FirstTimeUs: { } ff, LastTimeUs: { } fl }) filledSpans.AddRange(Cover(ff, fl, facts.HolesOf(fill), SpanKind.Filled));
 
         var merged = Merge(missing, start, end);
+        if (notChecked is not null) merged.Add(notChecked);
         var missingUs = merged.Sum(s => s.ToUs - s.FromUs);
         // Дыры файла ещё не посчитаны (каталог прошлой версии, первая проверка не дошла до файла): «полным» быть не может.
         var holesUnknown = recorded is { HolesKnown: false };
@@ -318,7 +329,7 @@ public static class DataCalendar
         }
 
         if (holesUnknown) return Result(DayState.Partial, "дыры в данных ещё не посчитаны (идёт проверка каталога)", missingUs, unverified: true, spans: spans);
-        if (missingUs == 0) return Result(DayState.Full, live ? "день идёт; пропусков нет" : open ? "пропусков нет до последней проверки каталога" : "пропусков нет", 0, spans: spans);
+        if (missingUs == 0) return Result(DayState.Full, live ? "день идёт; пропусков нет до последней проверки каталога" : "пропусков нет", 0, spans: spans);
         var subject = stream == DataKind.Book ? "книга неизвестна" : "нет данных";
         return Result(DayState.Partial, $"{subject} {Reasons(merged, missingUs)}", missingUs, spans: spans);
     }
@@ -343,7 +354,9 @@ public static class DataCalendar
             if (m.State is StreamState.Syncing && (stream != DataKind.Book || m.ToUs is null)) continue;
             if (m.Recovered == true && !(stream == DataKind.Book && m.State is StreamState.Gap or StreamState.Disconnected)) continue;
             var from = m.FromUs;
-            if (stream == DataKind.Events && m.State == StreamState.Disconnected && m.AtUs is { } at && at > from && m.Stream.Contains("/liquidation/", StringComparison.Ordinal)) from = at;
+            // Обрыв ликвидаций (открытый, не простой записи — у того начало точное) — с момента, когда его заметили.
+            if (stream == DataKind.Events && m.State == StreamState.Disconnected && m.ToUs is null && m.AtUs is { } at && at > from
+                && m.Stream.Contains("/liquidation/", StringComparison.Ordinal) && !m.Reason.StartsWith(DowntimePrefix, StringComparison.Ordinal)) from = at;
             long to;
             if (m.ToUs is { } closed)
             {
@@ -393,7 +406,7 @@ public static class DataCalendar
             StreamState.Syncing => "пересинхронизация",
             _ => mark.State.ToString(),
         };
-        return mark.Reason.StartsWith("запись не работала", StringComparison.Ordinal) ? mark.Reason : $"{what}: {mark.Reason}";
+        return mark.Reason.StartsWith(DowntimePrefix, StringComparison.Ordinal) ? mark.Reason : $"{what}: {mark.Reason}";
     }
 
     /// <summary>Отрезки без дыр между <paramref name="first"/> и <paramref name="last"/>.</summary>
