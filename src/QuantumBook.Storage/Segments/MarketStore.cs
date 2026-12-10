@@ -76,6 +76,8 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
     private string? _lastError;
     private string? _recovered;
     private string? _sessionFile;
+    private readonly Dictionary<StreamKey, QualityEvent> _downtime = []; // открытые отметки простоя; под lock (_downtime)
+    private int _downtimeOpen; // их число, чтобы сделки не брали замок
 
     public MarketStore(string dataRoot, InstrumentId instrument, TimeProvider? time = null, MarketStoreOptions? options = null)
     {
@@ -117,11 +119,38 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
         {
             case TradeEvent trade:
                 Enqueue(new StoreItem(SegmentKind.Trades, SegmentFormat.TradeVariant(trade.IsAggregate), RawJournalFormat.DayOf(time), time, trade));
+                if (Volatile.Read(ref _downtimeOpen) > 0) EndDowntime(k => k.Kind == "trade", time); // сделки снова идут
                 break;
             case var e when SegmentCodec.IsStoredEvent(e):
                 Enqueue(new StoreItem(SegmentKind.Events, string.Empty, RawJournalFormat.DayOf(time), time, e));
+                // Поток событий подключился (его первая отметка): простой этого потока кончился.
+                if (e is QualityEvent q && Volatile.Read(ref _downtimeOpen) > 0 && q.Stream.Kind is not ("trade" or "book")) EndDowntime(k => k == q.Stream, time);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Закрывает отметки простоя потоков (<see cref="BeginLiveSession"/>) на времени первых данных этого запуска: сделки —
+    /// первая сделка, стакан — первый снимок книги, события — подключение потока. Данные пришли раньше последних старых
+    /// (повтор после перезапуска) — простоя не было: отметка закрывается нулевой и «восстановлена».
+    /// </summary>
+    private void EndDowntime(Func<StreamKey, bool> match, long timeUs)
+    {
+        List<QualityEvent>? closed = null;
+        lock (_downtime)
+        {
+            foreach (var (key, mark) in _downtime)
+            {
+                if (!match(key)) continue;
+                var to = Math.Max(timeUs, mark.FromUs);
+                (closed ??= []).Add(mark with { Meta = new EventMeta(to, null, to, 0, EventSource.Derived), ToUs = to, Recovered = to == mark.FromUs });
+            }
+
+            foreach (var q in closed ?? []) _downtime.Remove(q.Stream);
+            Volatile.Write(ref _downtimeOpen, _downtime.Count);
+        }
+
+        foreach (var q in closed ?? []) Enqueue(new StoreItem(SegmentKind.Events, string.Empty, RawJournalFormat.DayOf(q.Meta.EventTimeUs), q.Meta.EventTimeUs, q));
     }
 
     public IBookChangeListener? CreateBookListener(StreamKey stream, Func<L2Book> book)
@@ -435,12 +464,13 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
     public const string SessionFileName = "recording.json";
 
     /// <summary>
-    /// Начало живой записи (TD27, план 4А.9). Время между последними данными инструмента и этим запуском — простой
-    /// записи: каждый поток (<paramref name="streams"/>) получает отметку «запись не работала» с последних данных, без
-    /// конца (её закроет подключение потока). Если прошлый запуск оборвался (осталась отметка «запись идёт»), книги
-    /// последнего дня получают контрольный снимок «очищена» на время своих последних данных — иначе книга после сбоя
-    /// выглядела бы известной. Вызывать до первой записи этого запуска: снимок «очищена» должен лечь в файл раньше нового
-    /// снимка книги. Пишет отметку «запись идёт»; её снимает <see cref="DisposeAsync"/>.
+    /// Начало живой записи (TD27, план 4А.9). Время между последними данными инструмента и первыми данными этого запуска
+    /// — простой записи: каждый поток (<paramref name="streams"/>) получает отметку «запись не работала» с последних
+    /// данных; её закрывают первые данные потока этого запуска (сделка, снимок книги, подключение потока событий). Если
+    /// прошлый запуск оборвался (осталась отметка «запись идёт»), книги последнего дня сначала получают контрольный снимок
+    /// «очищена» на время своих последних данных — иначе книга после сбоя выглядела бы известной. Вызывать до первой
+    /// записи этого запуска: снимок «очищена» должен лечь в файл раньше нового снимка книги. Сначала пишет отметку «запись
+    /// идёт» (её снимает <see cref="DisposeAsync"/>), чтобы следующий запуск узнал о сбое этого.
     /// </summary>
     public LiveSessionStart? BeginLiveSession(IReadOnlyCollection<StreamKey> streams, long nowUs)
     {
@@ -448,47 +478,48 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
         var directory = SegmentFormat.InstrumentDirectory(_dataRoot, _instrument);
         var marker = Path.Combine(directory, SessionFileName);
         var crashed = File.Exists(marker);
-        LiveSessionStart? result = null;
-        if (LastData(directory) is { } last && last.LastUs < nowUs)
-        {
-            if (crashed)
-            {
-                foreach (var (variant, bookLast) in last.Books)
-                {
-                    var meta = new EventMeta(bookLast, null, bookLast, 0, EventSource.Derived);
-                    Enqueue(new StoreItem(SegmentKind.Book, variant, last.Day, bookLast, new BookCheckpoint(meta, 0, BookCheckpointReason.Cleared, [], [])));
-                }
-            }
-
-            var reason = crashed
-                ? "запись не работала: прошлый запуск записи оборвался (сбой, отключение питания или перезагрузка)"
-                : "запись не работала: запись была остановлена";
-            foreach (var stream in streams.Where(s => s.Instrument == _instrument))
-            {
-                Publish(new QualityEvent
-                {
-                    Instrument = _instrument,
-                    Meta = new EventMeta(last.LastUs, null, last.LastUs, 0, EventSource.Derived),
-                    Stream = stream,
-                    State = StreamState.Disconnected,
-                    FromUs = last.LastUs,
-                    Reason = reason,
-                    Recovered = false,
-                });
-            }
-
-            result = new LiveSessionStart(last.LastUs, crashed, streams.Count(s => s.Instrument == _instrument));
-        }
-
         Directory.CreateDirectory(directory);
         File.WriteAllText(marker, $"{{\"pid\":{Environment.ProcessId},\"startedUs\":{nowUs}}}\n");
         _sessionFile = marker;
-        return result;
+        if (LastData(directory) is not { } last) return null;
+        if (crashed)
+        {
+            foreach (var (variant, bookLast) in last.Books)
+            {
+                var meta = new EventMeta(bookLast, null, bookLast, 0, EventSource.Derived);
+                Enqueue(new StoreItem(SegmentKind.Book, variant, last.Day, bookLast, new BookCheckpoint(meta, 0, BookCheckpointReason.Cleared, [], [])));
+            }
+        }
+
+        var reason = crashed
+            ? "запись не работала: прошлый запуск записи оборвался (сбой, отключение питания или перезагрузка)"
+            : "запись не работала: запись была остановлена";
+        var marks = streams.Where(s => s.Instrument == _instrument).Distinct().Select(stream => new QualityEvent
+        {
+            Instrument = _instrument,
+            Meta = new EventMeta(last.LastUs, null, last.LastUs, 0, EventSource.Derived),
+            Stream = stream,
+            State = StreamState.Disconnected,
+            FromUs = last.LastUs,
+            Reason = reason,
+            Recovered = false,
+        }).ToList();
+        lock (_downtime)
+        {
+            foreach (var mark in marks) _downtime[mark.Stream] = mark;
+            Volatile.Write(ref _downtimeOpen, _downtime.Count);
+        }
+
+        foreach (var mark in marks) Enqueue(new StoreItem(SegmentKind.Events, string.Empty, last.Day, last.LastUs, mark));
+        return new LiveSessionStart(last.LastUs, crashed, marks.Count);
     }
+
+    /// <summary>Хвост файла, в котором ищутся последние блоки при запуске записи (блок — не больше 4 МБ данных).</summary>
+    internal const long TailBytes = 8L << 20;
 
     /// <summary>
     /// Последние данные инструмента: самый поздний день с файлами записи (без дозаполнения из архива), наибольшее время
-    /// биржи по заголовкам блоков всех его файлов и отдельно у каждого файла стакана.
+    /// биржи по заголовкам последних блоков всех его файлов и отдельно у каждого файла стакана.
     /// </summary>
     private static (DateOnly Day, long LastUs, List<(string Variant, long LastUs)> Books)? LastData(string directory)
     {
@@ -517,9 +548,10 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
                 var isTrade = name.StartsWith("trade-", StringComparison.Ordinal) && name.EndsWith(".qbt", StringComparison.Ordinal) && !name.EndsWith(SegmentFormat.ArchiveSuffix + ".qbt", StringComparison.Ordinal);
                 if (!isBook && !isTrade && name != SegmentFormat.EventsFile) continue;
                 long? fileLast = null;
+                void Seen(long to) => fileLast = fileLast is null ? to : Math.Max(fileLast.Value, to);
                 try
                 {
-                    SegmentReader.WalkBlocks(file, long.MaxValue, (_, _, to) => fileLast = fileLast is null ? to : Math.Max(fileLast.Value, to));
+                    if (!SegmentReader.WalkTail(file, TailBytes, (_, to) => Seen(to))) SegmentReader.WalkBlocks(file, long.MaxValue, (_, _, to) => Seen(to));
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
@@ -605,6 +637,7 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
             _lastCheckpointUs = time;
             _last = meta;
             _cleared = reason == BookCheckpointReason.Cleared;
+            if (reason == BookCheckpointReason.Snapshot && Volatile.Read(ref store._downtimeOpen) > 0) store.EndDowntime(k => k == stream, time); // книга снова известна
         }
     }
 }

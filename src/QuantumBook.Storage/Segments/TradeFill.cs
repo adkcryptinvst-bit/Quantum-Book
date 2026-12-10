@@ -59,10 +59,23 @@ public sealed class TradeFillWriter : IDisposable
         ArgumentNullException.ThrowIfNull(trade);
         ObjectDisposedException.ThrowIf(_done, this);
         if (trade.Instrument != _id) throw new ArgumentException($"сделка {trade.Instrument}, а файл {_id}", nameof(trade));
-        _temp.Add(trade.Meta.EventTimeUs, 0, (codec, buffer) => codec.WriteTrade(buffer, trade));
+        Append(_temp, trade, _blockRecords);
         Records++;
-        if (_temp.Count >= _blockRecords) _temp.CloseBlock();
     }
+
+    /// <summary>
+    /// Сделка в блок; блок закрывается по числу записей и на скачке времени биржи больше 2 с, как у живой записи
+    /// (<see cref="MarketStoreOptions.SplitBlockOnJumpUs"/>): по заголовкам блоков видно, какое время дозаполнено.
+    /// </summary>
+    private static void Append(SegmentAppender appender, TradeEvent trade, int blockRecords)
+    {
+        var time = trade.Meta.EventTimeUs;
+        if (appender.Count > 0 && Math.Abs(time - appender.LastAddedUs) > SplitBlockOnJumpUs) appender.CloseBlock();
+        appender.Add(time, 0, (codec, buffer) => codec.WriteTrade(buffer, trade));
+        if (appender.Count >= blockRecords) appender.CloseBlock();
+    }
+
+    private static readonly long SplitBlockOnJumpUs = new MarketStoreOptions().SplitBlockOnJumpUs;
 
     /// <summary>
     /// Переносит записанное в файл дозаполнения. Ничего не добавлено — временный файл удаляется, файл дня не трогается.
@@ -97,11 +110,7 @@ public sealed class TradeFillWriter : IDisposable
         // Файл уже есть: дописываем блоками. Открытие проверяет его и отрезает оборванный хвост прошлой записи.
         using (var appender = SegmentAppender.Open(_path, SegmentKind.Trades, _id, _day, _variant, _zstdLevel))
         {
-            foreach (var trade in SegmentReader.ReadTrades(temp))
-            {
-                appender.Add(trade.Meta.EventTimeUs, 0, (codec, buffer) => codec.WriteTrade(buffer, trade));
-                if (appender.Count >= _blockRecords) appender.CloseBlock();
-            }
+            foreach (var trade in SegmentReader.ReadTrades(temp)) Append(appender, trade, _blockRecords);
 
             appender.CloseBlock();
             appender.Sync();

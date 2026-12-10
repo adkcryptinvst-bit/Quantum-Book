@@ -107,6 +107,7 @@ public sealed class MarketHost : IAsyncDisposable
     private readonly string _userAgent;
     private readonly SemaphoreSlim _catalogGate = new(1, 1);
     private MarketCatalog? _catalog;
+    private MarketCatalog? _shown; // каталог для окна «Данные»: только после законченной проверки (Volatile)
     private long _budgetBytes; // меняет окно «Данные» (SetBudget); читается через Volatile
     private readonly List<BudgetLine> _removedRecently = []; // только под _catalogGate
     private BudgetSnapshot? _budget; // только под _catalogGate
@@ -257,14 +258,14 @@ public sealed class MarketHost : IAsyncDisposable
     /// <summary>Календарь окна «Данные» по каталогу; каталога ещё нет (первая проверка через 2 минуты) — <see langword="null"/>.</summary>
     public (CalendarView View, IReadOnlyList<RemovedFile> Removals)? Calendar(DateOnly from, DateOnly to)
     {
-        if (Volatile.Read(ref _catalog) is not { } catalog) return null;
+        if (Volatile.Read(ref _shown) is not { } catalog) return null;
         return (DataCalendar.Build(catalog, Instruments, from, to, DateTime.UtcNow), catalog.RecentRemovals(10));
     }
 
     /// <summary>День инструмента подробно и путь отчёта полноты за него (если есть).</summary>
     public (DayView View, string? Report)? Day(InstrumentId instrument, DateOnly day)
     {
-        if (Volatile.Read(ref _catalog) is not { } catalog) return null;
+        if (Volatile.Read(ref _shown) is not { } catalog) return null;
         var report = ArchiveBackfill.ReportPath(Path.Combine(_logs, "reports"), instrument, day);
         return (DataCalendar.Day(catalog, instrument, day, DateTime.UtcNow), File.Exists(report) ? report : null);
     }
@@ -279,13 +280,27 @@ public sealed class MarketHost : IAsyncDisposable
     public void SetBudget(int gb)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(gb);
-        var bytes = (long)gb << 30;
-        Volatile.Write(ref _budgetBytes, bytes);
-        var storage = Storage;
-        if (storage.Budget is { } budget)
+        Volatile.Write(ref _budgetBytes, (long)gb << 30);
+        UpdateStorage(s => s);
+    }
+
+    /// <summary>
+    /// Снимок хранилища меняется только здесь (проверка каталога, её ход, новый бюджет из окна — из разных потоков): без
+    /// потерянных изменений, и бюджет в снимке — всегда действующий (проверка, начатая до нового бюджета, не вернёт старый).
+    /// </summary>
+    private void UpdateStorage(Func<StorageSnapshot, StorageSnapshot> change)
+    {
+        while (true)
         {
-            var level = DiskBudget.LevelOf(budget.UsedBytes, bytes);
-            Volatile.Write(ref _storage, storage with { Budget = budget with { BudgetBytes = bytes, Level = level, Exceeded = false } });
+            var current = Volatile.Read(ref _storage);
+            var next = change(current);
+            var bytes = Volatile.Read(ref _budgetBytes);
+            if (next.Budget is { } budget && budget.BudgetBytes != bytes)
+            {
+                next = next with { Budget = budget with { BudgetBytes = bytes, Level = DiskBudget.LevelOf(budget.UsedBytes, bytes), Exceeded = false } };
+            }
+
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _storage, next, current), current)) return;
         }
     }
 
@@ -352,18 +367,18 @@ public sealed class MarketHost : IAsyncDisposable
         if (_catalogGate.CurrentCount == 0)
         {
             const string Waiting = "ждёт окончания пересборки из журнала или другой проверки…";
-            Volatile.Write(ref _storage, Storage with { Status = Waiting });
+            UpdateStorage(s => s with { Status = Waiting });
             progress?.Report(Waiting);
         }
 
         await _catalogGate.WaitAsync(cancel).ConfigureAwait(false);
-        var previous = Storage;
+        var previousStatus = Storage.Status;
         try
         {
-            Volatile.Write(ref _storage, previous with { Running = true, Status = full ? "полная проверка хранилища…" : "проверка каталога…" });
+            UpdateStorage(s => s with { Running = true, Status = full ? "полная проверка хранилища…" : "проверка каталога…" });
             var report = new InlineProgress(message =>
             {
-                Volatile.Write(ref _storage, Storage with { Status = message });
+                UpdateStorage(s => s with { Status = message });
                 progress?.Report(message);
             });
             var result = await Task.Run(() =>
@@ -378,20 +393,22 @@ public sealed class MarketHost : IAsyncDisposable
                 var refresh = _catalog.Refresh(full, report, cancel);
                 return (Refresh: ApplyBudget(_catalog, refresh, report, cancel), Budget: _budget);
             }, cancel).ConfigureAwait(false);
-            Volatile.Write(ref _storage, new StorageSnapshot(result.Refresh.Summary, StorageText.Result(result.Refresh), false, _catalog?.Recovered, result.Budget));
+            UpdateStorage(_ => new StorageSnapshot(result.Refresh.Summary, StorageText.Result(result.Refresh), false, _catalog?.Recovered, result.Budget));
+            Volatile.Write(ref _shown, _catalog);
             return result.Refresh;
         }
         catch (OperationCanceledException)
         {
-            Volatile.Write(ref _storage, previous with { Running = false });
+            UpdateStorage(s => s with { Running = false, Status = previousStatus });
             throw;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // Каталог открывается заново при следующей проверке (если он испорчен — откладывается и собирается заново).
+            Volatile.Write(ref _shown, null);
             _catalog?.Dispose();
             _catalog = null;
-            Volatile.Write(ref _storage, previous with { Running = false, Status = (full ? "полная проверка хранилища не удалась: " : "проверка каталога не удалась: ") + exception.Message });
+            UpdateStorage(s => s with { Running = false, Status = (full ? "полная проверка хранилища не удалась: " : "проверка каталога не удалась: ") + exception.Message });
             throw;
         }
         finally
@@ -783,6 +800,7 @@ public sealed class MarketHost : IAsyncDisposable
 
         if (await _catalogGate.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false))
         {
+            Volatile.Write(ref _shown, null);
             _catalog?.Dispose();
             _catalog = null;
             _catalogGate.Release();

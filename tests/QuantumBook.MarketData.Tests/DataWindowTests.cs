@@ -205,7 +205,7 @@ public sealed class DataWindowTests : IDisposable
             using var command = connection.CreateCommand();
             command.CommandText = """
                 DROP TABLE holes; DROP TABLE completeness; DROP TABLE removed;
-                ALTER TABLE files DROP COLUMN missing; ALTER TABLE files DROP COLUMN holes_known;
+                ALTER TABLE files DROP COLUMN missing; ALTER TABLE files DROP COLUMN holes_known; ALTER TABLE gaps DROP COLUMN at_us;
                 DELETE FROM meta WHERE key LIKE 'log:%';
                 PRAGMA user_version=2;
                 """;
@@ -216,14 +216,18 @@ public sealed class DataWindowTests : IDisposable
         {
             Assert.Null(catalog.Recovered); // не отложен: перешёл на новую версию
             var file = catalog.Files(Btc).Single();
-            Assert.Equal(sha, file.Sha256);
+            Assert.Equal((sha, false), (file.Sha256, file.HolesKnown));
             Assert.Empty(catalog.Holes(Btc, Day, Day));
+            // Дыры ещё не посчитаны — день не «полный».
+            var cell = DataCalendar.Build(catalog, [Btc], Day, Day, Now.UtcDateTime).Rows.Single(r => r.Stream == DataKind.Trades).Cells.Single();
+            Assert.Equal((DayState.Partial, true), (cell.State, cell.Unverified));
+            Assert.Contains("дыры в данных ещё не посчитаны", cell.Text, StringComparison.Ordinal);
 
             var refresh = catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
             Assert.Empty(refresh.Problems);
             Assert.Equal(0, refresh.Hashed); // SHA-256 закрытого дня не пересчитывался
             Assert.Equal([new DataHole(Us(Day, 0), Us(Day, 60))], catalog.Holes(Btc, Day, Day)[Rel(path)]);
-            Assert.Equal(sha, catalog.Files(Btc).Single().Sha256);
+            Assert.Equal((sha, true), (catalog.Files(Btc).Single().Sha256, catalog.Files(Btc).Single().HolesKnown));
         }
 
         using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={MarketCatalog.PathOf(_root)};Pooling=false"))
@@ -403,13 +407,20 @@ public sealed class DataWindowTests : IDisposable
         Assert.Equal(t2 + S, records[^1].Meta.EventTimeUs);
         Assert.False(File.Exists(marker));
 
+        // Отметки простоя: открываются при запуске, закрываются первыми данными потока (книга — снимок, сделки — первая
+        // сделка); поток funding в тесте не подключался — его отметка открыта. Третий запуск данных не получил.
         var marks = SegmentReader.ReadEvents(eventsPath).OfType<QualityEvent>().ToList();
-        Assert.Equal(6, marks.Count);
-        Assert.All(marks, m => Assert.Equal((StreamState.Disconnected, (long?)null, (bool?)false), (m.State, m.ToUs, m.Recovered)));
-        Assert.Equal([bookKey, tradeKey, funding], marks.Take(3).Select(m => m.Stream));
-        Assert.All(marks.Take(3), m => Assert.Equal((t1 + (2 * S), "запись не работала: запись была остановлена"), (m.FromUs, m.Reason)));
-        Assert.All(marks.Skip(3), m => Assert.Equal(
-            (t2 + (3 * S), "запись не работала: прошлый запуск записи оборвался (сбой, отключение питания или перезагрузка)"), (m.FromUs, m.Reason)));
+        Assert.All(marks, m => Assert.Equal((StreamState.Disconnected, (bool?)false), (m.State, m.Recovered)));
+        const string Stopped = "запись не работала: запись была остановлена";
+        const string Crashed = "запись не работала: прошлый запуск записи оборвался (сбой, отключение питания или перезагрузка)";
+        Assert.Equal(
+            [
+                (bookKey, t1 + (2 * S), (long?)null, Stopped), (tradeKey, t1 + (2 * S), null, Stopped), (funding, t1 + (2 * S), null, Stopped),
+                (bookKey, t1 + (2 * S), t2, Stopped), (tradeKey, t1 + (2 * S), t2 + (3 * S), Stopped),
+                (bookKey, t2 + (3 * S), null, Crashed), (tradeKey, t2 + (3 * S), null, Crashed), (funding, t2 + (3 * S), null, Crashed),
+            ],
+            marks.Select(m => (m.Stream, m.FromUs, m.ToUs, m.Reason)));
+        Assert.Equal(t2, marks[3].Meta.EventTimeUs); // закрытая отметка — на время первых данных
 
         // Календарь: простой виден у стакана как время без книги с причиной.
         using var catalog = MarketCatalog.Open(_root, new Clock(Now));
@@ -567,6 +578,245 @@ public sealed class DataWindowTests : IDisposable
         ];
         var merged = DataCalendar.Merge(spans, 0, 45);
         Assert.Equal([new DaySpan(0, 5, SpanKind.Missing, "g"), new DaySpan(10, 30, SpanKind.Missing, "a; b; c; …"), new DaySpan(40, 45, SpanKind.Missing, "f")], merged);
+    }
+
+    // ---------- Замечания независимого обзора (раунд 1) ----------
+
+    private static QualityEvent Q(StreamKey stream, StreamState state, long from, long? to, string reason, bool? recovered = null, long? at = null) => new()
+    {
+        Instrument = Btc,
+        Meta = new EventMeta(at ?? to ?? from, null, at ?? to ?? from, 1, EventSource.Derived),
+        Stream = stream,
+        State = state,
+        FromUs = from,
+        ToUs = to,
+        Reason = reason,
+        Recovered = recovered,
+    };
+
+    private async Task<IReadOnlyList<DayLine>> DayAsync(DateOnly day, Action<MarketStore> write, DateTimeOffset? now = null)
+    {
+        await using (var store = new MarketStore(_root, Btc))
+        {
+            write(store);
+        }
+
+        Age(Old);
+        using var catalog = MarketCatalog.Open(_root, new Clock(now ?? Now));
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        return DataCalendar.Day(catalog, Btc, day, (now ?? Now).UtcDateTime).Streams;
+    }
+
+    [Fact]
+    public async Task Пересинхронизация_стакана_короче_5_с_с_восстановлением_это_пропуск()
+    {
+        Segment(SegmentKind.Book, "diff", Day, [Us(Day, 0), Us(Day, 43_200)], [Us(Day, 43_203), Us(Day, 86_399)]);
+        var book = new StreamKey(Btc, "book", "diff");
+        var trades = new StreamKey(Btc, "trade", "agg");
+        var lines = await DayAsync(Day, store =>
+        {
+            // Разрыв номеров в 12:00, новый снимок через 3 с: отметка закрыта «восстановлено» — книга 3 с была неизвестна.
+            store.Publish(Q(book, StreamState.Gap, Us(Day, 43_200), Us(Day, 43_203), "разрыв номеров", recovered: true));
+            store.Publish(Q(book, StreamState.Stale, Us(Day, 50_000), Us(Day, 50_004), "updates resumed", recovered: true)); // номера без разрыва — книга верна
+            store.Publish(Q(trades, StreamState.Gap, Us(Day, 60_000), Us(Day, 60_005), "догружено", recovered: true)); // сделки догружены — не пропуск
+        });
+
+        var line = lines.Single(l => l.Stream == DataKind.Book);
+        Assert.Equal((DayState.Partial, 3 * S), (line.Cell.State, line.Cell.MissingUs));
+        Assert.Equal("книга неизвестна 3 с за день: 12:00:00–12:00:03 пропуск: разрыв номеров", line.Cell.Text);
+    }
+
+    [Fact]
+    public async Task Открытый_пропуск_сделок_посреди_данных_делает_день_неполным()
+    {
+        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 0), Us(Day, 86_399)]);
+        var lines = await DayAsync(Day, store => store.Publish(Q(new StreamKey(Btc, "trade", "agg"), StreamState.Gap, Us(Day, 36_000), null, "пропуск номеров 5")));
+        var trades = lines.Single(l => l.Stream == DataKind.Trades);
+        Assert.Equal((DayState.Partial, true), (trades.Cell.State, trades.Cell.Unverified));
+        Assert.Contains("10:00:00–10:00:00 пропуск: пропуск номеров 5", trades.Cell.Text, StringComparison.Ordinal);
+    }
+
+    /// <summary>Хранилище без деления блоков по времени: один блок на весь день (дыр по заголовкам нет).</summary>
+    private static readonly MarketStoreOptions OneBlock = new() { SplitBlockOnJumpUs = long.MaxValue, FlushEvery = TimeSpan.FromHours(1) };
+
+    [Fact]
+    public async Task Короткий_простой_записи_меньше_допуска_виден_до_первых_данных()
+    {
+        var tradeKey = new StreamKey(Btc, "trade", "agg");
+        var t = Us(Day, 3600);
+        await using (var store = new MarketStore(_root, Btc, options: OneBlock))
+        {
+            store.Publish(Trade(Us(Day, 0), 1));
+            store.Publish(Trade(t, 2));
+        }
+
+        await using (var store = new MarketStore(_root, Btc, options: OneBlock))
+        {
+            Assert.NotNull(store.BeginLiveSession([tradeKey], t + S));
+            store.Publish(Trade(t + (4 * S), 3)); // 4 с без сделок — меньше допуска дыр 10 с
+            store.Publish(Trade(Us(Day, 86_399), 4));
+        }
+
+        Age(Old);
+        using var catalog = MarketCatalog.Open(_root, new Clock(Now));
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var trades = DataCalendar.Day(catalog, Btc, Day, Now.UtcDateTime).Streams.Single(l => l.Stream == DataKind.Trades);
+        Assert.Equal((DayState.Partial, 4 * S), (trades.Cell.State, trades.Cell.MissingUs));
+        Assert.Contains("01:00:00–01:00:04 запись не работала: запись была остановлена", trades.Cell.Text, StringComparison.Ordinal);
+        Assert.Empty(catalog.Holes(Btc, Day, Day));
+    }
+
+    [Fact]
+    public async Task Простой_дольше_суток_виден_в_дне_возобновления()
+    {
+        var bookKey = new StreamKey(Btc, "book", "diff");
+        var before = Day.AddDays(-2);
+        var book = new L2Book();
+        book.Load([new PriceLevel(100, 5)], [new PriceLevel(101, 3)]);
+        await using (var store = new MarketStore(_root, Btc, options: OneBlock))
+        {
+            var listener = store.CreateBookListener(bookKey, () => book)!;
+            listener.OnBookReset(1, new EventMeta(Us(before, 86_000), null, Us(before, 86_000), 1, EventSource.Ws));
+        }
+
+        await using (var store = new MarketStore(_root, Btc, options: OneBlock))
+        {
+            Assert.NotNull(store.BeginLiveSession([bookKey], Us(Day, 0)));
+            var listener = store.CreateBookListener(bookKey, () => book)!;
+            listener.OnBookReset(2, new EventMeta(Us(Day, 3), null, Us(Day, 3), 2, EventSource.Ws)); // книга снова известна в 00:00:03
+            Change(listener, book, true, 100, 6, Us(Day, 86_399), 3);
+        }
+
+        Age(Old);
+        using var catalog = MarketCatalog.Open(_root, new Clock(Now));
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var line = DataCalendar.Day(catalog, Btc, Day, Now.UtcDateTime).Streams.Single(l => l.Stream == DataKind.Book);
+        Assert.Equal((DayState.Partial, 3 * S), (line.Cell.State, line.Cell.MissingUs)); // край 3 с меньше допуска, но это простой
+        Assert.Contains("запись не работала: запись была остановлена", line.Cell.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Файл_без_единого_целого_блока_не_полный()
+    {
+        var path = SegmentFormat.FilePath(_root, Btc, Day, SegmentKind.Book, "diff");
+        SegmentAppender.Open(path, SegmentKind.Book, Btc, Day, "diff", 3).Dispose(); // только заголовок файла
+        Age(Old);
+        using var catalog = MarketCatalog.Open(_root, new Clock(Now));
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var line = DataCalendar.Day(catalog, Btc, Day, Now.UtcDateTime).Streams.Single(l => l.Stream == DataKind.Book);
+        Assert.Equal((DayState.Partial, 86_400 * S), (line.Cell.State, line.Cell.MissingUs));
+        Assert.Contains("в файле нет ни одного целого блока", line.Cell.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Прошлый_день_до_проверки_каталога_после_полуночи_судится_по_проверке()
+    {
+        Segment(SegmentKind.Book, "diff", Day, [Us(Day, 0), Us(Day, 86_279)]); // данные до 23:57:59
+        var checkedAt = new DateTimeOffset(2026, 12, 2, 23, 58, 0, TimeSpan.Zero);
+        using var catalog = MarketCatalog.Open(_root, new Clock(checkedAt));
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var cell = DataCalendar.Build(catalog, [Btc], Day, Day, checkedAt.AddMinutes(7).UtcDateTime).Rows.Single(r => r.Stream == DataKind.Book).Cells.Single();
+        Assert.Equal((DayState.Full, false, "пропусков нет до последней проверки каталога"), (cell.State, cell.Live, cell.Text));
+    }
+
+    [Fact]
+    public async Task Обрыв_ликвидаций_начинается_когда_его_заметили()
+    {
+        var liquidations = new StreamKey(Btc, "liquidation", "force");
+        var lines = await DayAsync(Day, store =>
+        {
+            store.Publish(new FundingEvent { Instrument = Btc, Meta = new EventMeta(Us(Day, 0), Us(Day, 0), Us(Day, 0), 1, EventSource.Ws), Rate = 0.0001m });
+            // Последняя ликвидация в 01:00, обрыв замечен в 05:00, подключение в 05:01.
+            store.Publish(Q(liquidations, StreamState.Disconnected, Us(Day, 3600), null, "disconnected: сеть", recovered: false, at: Us(Day, 18_000)));
+            store.Publish(Q(liquidations, StreamState.Syncing, Us(Day, 18_060), null, "connected"));
+            store.Publish(new FundingEvent { Instrument = Btc, Meta = new EventMeta(Us(Day, 86_399), Us(Day, 86_399), Us(Day, 86_399), 2, EventSource.Ws), Rate = 0.0001m });
+        });
+
+        var events = lines.Single(l => l.Stream == DataKind.Events);
+        Assert.Equal((DayState.Partial, 60 * S), (events.Cell.State, events.Cell.MissingUs));
+        Assert.Equal("нет данных 1 мин 0 с за день: 05:00:00–05:01:00 обрыв: disconnected: сеть", events.Cell.Text);
+    }
+
+    [Fact]
+    public void Последние_блоки_ищутся_по_хвосту_файла_так_же_как_с_начала()
+    {
+        var blocks = Enumerable.Range(0, 400).Select(i => new[] { Us(Day, i * 3), Us(Day, (i * 3) + 1) }).ToArray();
+        var path = Segment(SegmentKind.Trades, "agg", Day, blocks);
+        List<long> Walk(long tail)
+        {
+            var seen = new List<long>();
+            Assert.True(SegmentReader.WalkTail(path, tail, (_, to) => seen.Add(to)));
+            return seen;
+        }
+
+        var all = new List<long>();
+        SegmentReader.WalkBlocks(path, long.MaxValue, (_, _, to) => all.Add(to), TestContext.Current.CancellationToken);
+        Assert.Equal(all, Walk(1L << 30)); // весь файл в хвосте
+        var tail = Walk(2_000);
+        Assert.InRange(tail.Count, 5, all.Count - 1);
+        Assert.Equal(all.TakeLast(tail.Count), tail);
+
+        // Недописанный последний блок (сбой посреди записи) — хвост тот же, без него.
+        var bytes = File.ReadAllBytes(path);
+        File.WriteAllBytes(path, bytes[..^3]);
+        Assert.Equal(all.SkipLast(1).TakeLast(Walk(2_000).Count), Walk(2_000));
+        // Мусор в конце — цепочки нет: обход с начала.
+        File.WriteAllBytes(path, [.. bytes, .. new byte[100]]);
+        Assert.False(SegmentReader.WalkTail(path, 2_000, (_, _) => { }));
+    }
+
+    [Fact]
+    public void Вернувшийся_больше_образца_файл_сверяется_с_образцом_по_началу()
+    {
+        var path = Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 0)], [Us(Day, 1)]);
+        Age(Old);
+        var clock = new Clock(Now);
+        using var catalog = MarketCatalog.Open(_root, clock);
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var original = File.ReadAllBytes(path);
+        File.Delete(path);
+        Assert.Single(catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken).Problems);
+
+        // Вернулся другим и длиннее (другое начало, лишний блок) — проблема; прежним и длиннее — рост принимается.
+        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 5)], [Us(Day, 1)], [Us(Day, 2)]);
+        File.SetLastWriteTimeUtc(path, Old);
+        Assert.Contains(catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken).Problems, p => p.Contains("не совпал с образцом SHA-256 (начало файла другое)", StringComparison.Ordinal));
+
+        File.WriteAllBytes(path, original);
+        Segment(SegmentKind.Trades, "agg", Day, [Us(Day, 2)]);
+        File.SetLastWriteTimeUtc(path, Old.AddMinutes(-5));
+        Assert.Empty(catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken).Problems);
+        Assert.Equal(3, catalog.Files(Btc).Single().Blocks);
+    }
+
+    [Fact]
+    public void Дозаполнение_тоже_делит_блоки_на_скачках_времени()
+    {
+        var writer = TradeFillWriter.Begin(_root, Btc, Day, "agg");
+        foreach (var (time, id) in new[] { (Us(Day, 10), 1L), (Us(Day, 11), 2L), (Us(Day, 20), 3L) }) writer.Add(Trade(time, id) with { Meta = new EventMeta(time, null, time, id, EventSource.Rest, EventFlags.Archive) });
+        var commit = writer.Commit();
+        Assert.Equal([(Us(Day, 10), Us(Day, 11)), (Us(Day, 20), Us(Day, 20))], Blocks(commit.Path));
+    }
+
+    [Fact]
+    public async Task Окно_читает_календарь_во_время_проверки_каталога()
+    {
+        for (var d = 0; d < 20; d++) Segment(SegmentKind.Trades, "agg", Day.AddDays(-d), [Us(Day.AddDays(-d), 0), Us(Day.AddDays(-d), 86_399)]);
+        using var catalog = MarketCatalog.Open(_root, new Clock(Now));
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        using var stop = new CancellationTokenSource();
+        var refresher = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested) catalog.Refresh(full: true, cancel: CancellationToken.None);
+        }, TestContext.Current.CancellationToken);
+        for (var i = 0; i < 30; i++)
+        {
+            var view = DataCalendar.Build(catalog, [Btc], Day.AddDays(-19), Day, Now.UtcDateTime);
+            Assert.All(view.Rows.Single(r => r.Stream == DataKind.Trades).Cells, c => Assert.Equal(DayState.Full, c.State));
+        }
+
+        await stop.CancelAsync();
+        await refresher;
     }
 
     // ---------- Команды канала ----------

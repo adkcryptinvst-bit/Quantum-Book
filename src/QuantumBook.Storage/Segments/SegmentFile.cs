@@ -76,6 +76,68 @@ public static class SegmentReader
         }
     }
 
+    /// <summary>
+    /// Заголовки блоков в последних <paramref name="tailBytes"/> байтах файла, без обхода с начала (запуск записи после
+    /// сбоя не ждёт десятков тысяч заголовков). В хвосте ищется цепочка заголовков, которая доходит до конца файла
+    /// (последний блок может быть недописан); её первый блок сверяется по CRC, у всех проверяются резерв и время (день
+    /// файла ± сутки). Цепочки нет (испорченный хвост, блок больше хвоста) — <see langword="false"/>: тогда — с начала.
+    /// </summary>
+    public static bool WalkTail(string path, long tailBytes, Action<long, long> onBlock)
+    {
+        ArgumentNullException.ThrowIfNull(onBlock);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.RandomAccess);
+        var length = file.Length;
+        var start = new byte[Math.Min(length, 4096)];
+        file.ReadExactly(start);
+        var headerEnd = SegmentFormat.ReadFileHeader(start, out var header);
+        if (headerEnd < 0) return false;
+        var from = Math.Max(headerEnd, length - tailBytes);
+        var buffer = new byte[length - from];
+        file.Position = from;
+        file.ReadExactly(buffer);
+        var dayStart = (header.Day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc) - DateTime.UnixEpoch).Ticks / 10;
+        var (low, high) = (dayStart - 86_400_000_000, dayStart + (2 * 86_400_000_000));
+        for (var i = 0; i + SegmentFormat.BlockHeaderSize <= buffer.Length; i++)
+        {
+            if (BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(i)) != SegmentFormat.BlockMagic) continue;
+            if (from + i != headerEnd && !Anchored(buffer, i)) continue;
+            if (!Chain(buffer, i, low, high, null)) continue;
+            Chain(buffer, i, low, high, onBlock);
+            return true;
+        }
+
+        return from == headerEnd && buffer.Length < SegmentFormat.BlockHeaderSize; // файл без блоков (или только начатый) — блоков нет
+    }
+
+    /// <summary>Первый блок цепочки целиком в хвосте и сходится по CRC.</summary>
+    private static bool Anchored(byte[] buffer, int at)
+    {
+        if (!SegmentFormat.TryReadBlockHeader(buffer.AsSpan(at, SegmentFormat.BlockHeaderSize), out var block)) return false;
+        if (buffer.Length - at - SegmentFormat.BlockHeaderSize < block.CompressedLength) return false;
+        var head = buffer.AsSpan(at, SegmentFormat.BlockHeaderSize);
+        return SegmentFormat.Crc(head[..SegmentFormat.CrcOffset], buffer.AsSpan(at + SegmentFormat.BlockHeaderSize, block.CompressedLength)) == block.Crc;
+    }
+
+    /// <summary>Цепочка заголовков от <paramref name="at"/> до конца буфера: хотя бы один целый блок, конец — точно или недописанный блок.</summary>
+    private static bool Chain(byte[] buffer, int at, long low, long high, Action<long, long>? onBlock)
+    {
+        long position = at;
+        var blocks = 0;
+        while (buffer.Length - position >= SegmentFormat.BlockHeaderSize)
+        {
+            var head = buffer.AsSpan((int)position, SegmentFormat.BlockHeaderSize);
+            if (!SegmentFormat.TryReadBlockHeader(head, out var block) || BinaryPrimitives.ReadUInt32LittleEndian(head[36..]) != 0) return false;
+            if (block.FirstTimeUs > block.LastTimeUs || block.FirstTimeUs < low || block.LastTimeUs > high) return false;
+            var next = position + SegmentFormat.BlockHeaderSize + block.CompressedLength;
+            if (next > buffer.Length) break; // последний блок недописан (сбой посреди записи)
+            onBlock?.Invoke(block.FirstTimeUs, block.LastTimeUs);
+            blocks++;
+            position = next;
+        }
+
+        return blocks > 0;
+    }
+
     /// <summary>Незаконченный последний блок: у файла, в который ещё пишут, это не ошибка, а блок в пути на диск.</summary>
     public static bool IsUnfinished(string problem) => problem is UnfinishedHeader or UnfinishedBlock;
 

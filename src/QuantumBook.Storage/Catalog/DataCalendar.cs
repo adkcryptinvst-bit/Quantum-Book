@@ -134,15 +134,19 @@ public static class DataCalendar
         public required IReadOnlyList<CompletenessMark> Completeness { get; init; }
         public required IReadOnlyList<RemovedFile> Removed { get; init; }
 
-        public static Facts Load(MarketCatalog catalog, InstrumentId id, DateOnly from, DateOnly to) => new()
+        public static Facts Load(MarketCatalog catalog, InstrumentId id, DateOnly from, DateOnly to)
         {
-            Instrument = id,
-            Files = catalog.Files(id, from, to, withMissing: true),
-            Holes = catalog.Holes(id, from, to),
-            Marks = catalog.Gaps(id, from.AddDays(-1), to),
-            Completeness = catalog.Completeness(id, from, to),
-            Removed = catalog.Removed(id, from, to),
-        };
+            var days = catalog.Days(id, from, to, from.AddDays(-1));
+            return new Facts
+            {
+                Instrument = id,
+                Files = days.Files,
+                Holes = days.Holes,
+                Marks = days.Marks,
+                Completeness = days.Completeness,
+                Removed = days.Removed,
+            };
+        }
 
         /// <summary>
         /// Строки: сделки и стакан по вариантам (из файлов, удалений и итогов сверки за дни; ничего нет — одна строка без
@@ -181,13 +185,12 @@ public static class DataCalendar
         var today = DateOnly.FromDateTime(utcNow);
         if (day > today) return new DayLine(stream, variant, new CalendarCell(day, DayState.NoData, 0, 0, false, false, false, "день ещё не наступил"), [], [], null);
         var live = day == today;
-        // День идёт: статус — на последнюю проверку каталога (данные позже каталог ещё не видел).
+        // День идёт (или каталог ещё не проверял файлы после конца дня — первые минуты после полуночи): статус — на
+        // последнюю проверку каталога, данные позже неё каталог ещё не видел.
         var end = start + DayUs;
-        if (live)
-        {
-            var seen = checkedUtc is { } c ? (c - DateTime.UnixEpoch).Ticks / 10 : start;
-            end = Math.Clamp(Math.Min(seen, (utcNow - DateTime.UnixEpoch).Ticks / 10), start, end);
-        }
+        var seen = checkedUtc is { } c ? (c - DateTime.UnixEpoch).Ticks / 10 : start;
+        var open = live || seen < end;
+        if (open) end = Math.Clamp(Math.Min(seen, (utcNow - DateTime.UnixEpoch).Ticks / 10), start, end);
 
         var files = facts.Files.Where(f => f.Day == day && Matches(f, stream, variant)).ToList();
         var dayFiles = files.Select(f => new DayFile(f.Path, f.Bytes, f.Records, f.Source, f.Problem, f.MissingSinceUtc is not null)).ToList();
@@ -246,11 +249,15 @@ public static class DataCalendar
             // Отметки первыми: при одинаковых краях причина отрезка — отметка («запись не работала»), а не просто дыра.
             missing.AddRange(MarksOf(facts, stream, variant, start, end, recorded, holes));
             if (first - start > tolerance) missing.Add(new DaySpan(start, first, SpanKind.Missing, $"запись началась в {Time(first)}"));
-            if (end - lastUs > tolerance) missing.Add(new DaySpan(lastUs, end, SpanKind.Missing, live ? $"данных после {Time(lastUs)} ещё нет в каталоге" : $"запись кончилась в {Time(lastUs)}"));
+            if (end - lastUs > tolerance) missing.Add(new DaySpan(lastUs, end, SpanKind.Missing, open ? $"данных после {Time(lastUs)} ещё нет в каталоге" : $"запись кончилась в {Time(lastUs)}"));
             foreach (var hole in holes) missing.Add(new DaySpan(hole.FromUs, hole.ToUs, SpanKind.Missing, $"нет данных {Duration(hole.LengthUs)}"));
             covered.AddRange(Cover(first, lastUs, holes, SpanKind.Recorded));
         }
-        else if (recorded is null && stream != DataKind.Trades)
+        else if (recorded is not null)
+        {
+            missing.Add(new DaySpan(start, end, SpanKind.Missing, "в файле нет ни одного целого блока"));
+        }
+        else if (stream != DataKind.Trades)
         {
             missing.Add(new DaySpan(start, end, SpanKind.Missing, "нет данных"));
         }
@@ -259,6 +266,8 @@ public static class DataCalendar
 
         var merged = Merge(missing, start, end);
         var missingUs = merged.Sum(s => s.ToUs - s.FromUs);
+        // Дыры файла ещё не посчитаны (каталог прошлой версии, первая проверка не дошла до файла): «полным» быть не может.
+        var holesUnknown = recorded is { HolesKnown: false };
         var spans = covered.Select(s => Clip(s, start, end)).OfType<DaySpan>().Concat(filledSpans.Select(s => Clip(s, start, end)).OfType<DaySpan>()).Concat(merged).ToList();
 
         if (stream == DataKind.Trades)
@@ -302,30 +311,39 @@ public static class DataCalendar
 
             var why = stale ? "файл дописан после сверки, сверка повторится" : live ? "день идёт" : "ещё не сверено с архивом";
             if (recorded is null) return Result(DayState.Partial, $"нашей записи нет; {why}", missingUs, fill is not null, true, spans);
+            if (holesUnknown) return Result(DayState.Partial, $"{why}; дыры в данных ещё не посчитаны (идёт проверка каталога)", missingUs, fill is not null, true, spans);
             return missingUs == 0
                 ? Result(DayState.Full, $"{why}; по нашим данным пропусков нет", 0, fill is not null, true, spans)
                 : Result(DayState.Partial, $"{why}; {Reasons(merged, missingUs)}", missingUs, fill is not null, true, spans);
         }
 
-        if (missingUs == 0) return Result(DayState.Full, live ? "день идёт; пропусков нет" : "пропусков нет", 0, spans: spans);
+        if (holesUnknown) return Result(DayState.Partial, "дыры в данных ещё не посчитаны (идёт проверка каталога)", missingUs, unverified: true, spans: spans);
+        if (missingUs == 0) return Result(DayState.Full, live ? "день идёт; пропусков нет" : open ? "пропусков нет до последней проверки каталога" : "пропусков нет", 0, spans: spans);
         var subject = stream == DataKind.Book ? "книга неизвестна" : "нет данных";
         return Result(DayState.Partial, $"{subject} {Reasons(merged, missingUs)}", missingUs, spans: spans);
     }
 
     /// <summary>
     /// Отметки качества потока за день, обрезанные по дню. Закрытая отметка — её интервал. Отметка без конца длится до
-    /// следующей отметки того же потока или до следующих данных (по дырам файла), иначе до конца дня. «Синхронизация»
-    /// — пропуск только у стакана и только закрытая (подключение потока — не пропуск; книга без снимка видна дырой).
-    /// Пропуск сделок, восстановленный догрузкой, — не пропуск.
+    /// следующей отметки того же потока или до следующих данных (по дырам файла), иначе до конца дня; если данные идут
+    /// сразу, она всё равно делает день неполным (пропуск неизвестной длины — минимальный отрезок). «Синхронизация» —
+    /// пропуск только у стакана и только закрытая (подключение потока — не пропуск). Отметка «восстановлено» (сделки
+    /// догружены, поток снова идёт без потерь) — не пропуск, кроме пропуска и обрыва стакана: книга между ними и новым
+    /// снимком была неизвестна. Обрыв ликвидаций начинается, когда его заметили: тишина до него — не пропуск.
     /// </summary>
     private static IEnumerable<DaySpan> MarksOf(Facts facts, DataKind stream, string variant, long start, long end, CatalogFile recorded, IReadOnlyList<DataHole> holes)
     {
         var marks = facts.Marks.Where(m => StreamKey.TryParse(m.Stream, out var key) && Matches(key, stream, variant)).OrderBy(m => m.FromUs).ToList();
+        var starts = marks.GroupBy(m => m.Stream, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Select(m => m.FromUs).Distinct().Order().ToArray(), StringComparer.Ordinal);
+        var tolerance = stream == DataKind.Book ? DataHoles.BookToleranceUs : DataHoles.TradeToleranceUs;
         foreach (var m in marks)
         {
+            if (m.FromUs >= end || (m.ToUs is { } t && t <= start)) continue;
             if (m.State is StreamState.Normal) continue;
             if (m.State is StreamState.Syncing && (stream != DataKind.Book || m.ToUs is null)) continue;
-            if (m.State is StreamState.Gap && m.Recovered == true) continue;
+            if (m.Recovered == true && !(stream == DataKind.Book && m.State is StreamState.Gap or StreamState.Disconnected)) continue;
+            var from = m.FromUs;
+            if (stream == DataKind.Events && m.State == StreamState.Disconnected && m.AtUs is { } at && at > from && m.Stream.Contains("/liquidation/", StringComparison.Ordinal)) from = at;
             long to;
             if (m.ToUs is { } closed)
             {
@@ -333,13 +351,17 @@ public static class DataCalendar
             }
             else
             {
-                var next = marks.Where(o => o.Stream == m.Stream && o.FromUs > m.FromUs).Select(o => (long?)o.FromUs).Min();
-                var data = stream == DataKind.Events ? null : NextData(m.FromUs, recorded, holes, stream == DataKind.Book ? DataHoles.BookToleranceUs : DataHoles.TradeToleranceUs);
+                var later = starts[m.Stream];
+                var index = Array.BinarySearch(later, m.FromUs);
+                index = index < 0 ? ~index : index + 1;
+                long? next = index < later.Length ? later[index] : null;
+                var data = stream == DataKind.Events ? null : NextData(m.FromUs, recorded, holes, tolerance);
                 to = Math.Min(next ?? long.MaxValue, data ?? long.MaxValue);
                 if (to == long.MaxValue) to = end;
+                if (to <= from && from >= start) to = from + 1; // пропуск неизвестной длины: день всё равно не полный
             }
 
-            if (Clip(new DaySpan(m.FromUs, to, SpanKind.Missing, Reason(m)), start, end) is { } span) yield return span;
+            if (Clip(new DaySpan(from, to, SpanKind.Missing, Reason(m)), start, end) is { } span) yield return span;
         }
     }
 
