@@ -35,8 +35,14 @@ public sealed class ArchiveBackfill : IDisposable
     public static readonly TimeSpan FirstPass = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
 
-    /// <summary>Повтор, если архив ещё не опубликован или не скачался.</summary>
+    /// <summary>Повтор, если архив ещё не опубликован или не скачался (дальше — реже, см. <see cref="RetryDelay"/>).</summary>
     public static readonly TimeSpan RetryLater = TimeSpan.FromHours(1);
+
+    /// <summary>Реже всего — раз в сутки.</summary>
+    public static readonly TimeSpan RetryLongest = TimeSpan.FromDays(1);
+
+    /// <summary>Архив дня старше стольких дней так и не опубликован — спрашиваем раз в сутки.</summary>
+    public const int FreshDays = 3;
 
     /// <summary>Файл дня менялся недавно — ждём: живая запись ещё может дописать поздние сделки прошлого дня.</summary>
     public static readonly TimeSpan QuietPeriod = TimeSpan.FromMinutes(10);
@@ -84,7 +90,7 @@ public sealed class ArchiveBackfill : IDisposable
 
     private sealed class VenueState
     {
-        public Dictionary<DateOnly, (DateTime At, string Why)> Retry { get; } = [];
+        public Dictionary<DateOnly, (DateTime At, string Why, int Failures)> Retry { get; } = [];
         public DateTime LimitedUntil { get; set; }
         public string? Limited { get; set; }
     }
@@ -122,7 +128,19 @@ public sealed class ArchiveBackfill : IDisposable
         var today = DateOnly.FromDateTime(now);
         CleanTemp();
 
-        IReadOnlyList<DateOnly> candidates = only is { } one ? [one] : Candidates(_dataRoot, id, variant, today);
+        IReadOnlyList<DateOnly> candidates = Candidates(_dataRoot, id, variant, today);
+        if (only is { } one)
+        {
+            if (one < today && !candidates.Contains(one))
+            {
+                // Раньше первого дня нашей записи: такой день не «пустой день внутри записи», заполнять его нечем сверять.
+                days.Add(new BackfillDay(one, "нет нашей записи ни за этот день, ни раньше — сверять не с чем"));
+                return new BackfillPass(id, days, null);
+            }
+
+            candidates = [one];
+        }
+
         if (candidates.Count == 0) return new BackfillPass(id, days, null);
 
         var journalDays = RawJournalReader.Files(_dataRoot, id).Select(f => f.Day).ToHashSet();
@@ -183,13 +201,11 @@ public sealed class ArchiveBackfill : IDisposable
 
             if (fetch.State != ArchiveFetchState.Ok || archive is null)
             {
-                var why = fetch.State == ArchiveFetchState.NotPublished ? "архив биржи за день ещё не опубликован" : "архив не скачался: " + fetch.Message;
-                state.Retry[day] = (now + RetryLater, why);
-                days.Add(new BackfillDay(day, $"{why}; повтор около {Local(now + RetryLater)}"));
+                var notPublished = fetch.State == ArchiveFetchState.NotPublished;
+                days.Add(new BackfillDay(day, Later(state, day, today, now, notPublished ? "архив биржи за день ещё не опубликован" : "архив не скачался: " + fetch.Message, notPublished)));
                 continue;
             }
 
-            state.Retry.Remove(day);
             try
             {
                 progress?.Report($"{day:dd.MM}: сверяю с архивом (ждёт замка хранилища)…");
@@ -213,16 +229,16 @@ public sealed class ArchiveBackfill : IDisposable
                     _gate.Release();
                 }
 
+                state.Retry.Remove(day);
                 marks = [.. marks, mark];
                 WriteDailySummary(day);
                 days.Add(new BackfillDay(day, Describe(mark), mark));
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            catch (Exception exception) when (exception is not OperationCanceledException and not OutOfMemoryException)
             {
-                // Файл дня занят или не читается прямо сейчас: этот день — через час, остальные дни сверяются дальше.
-                var later = _utcNow() + RetryLater;
-                state.Retry[day] = (later, "сверка не удалась: " + exception.Message);
-                days.Add(new BackfillDay(day, $"сверка не удалась: {exception.Message}; повтор около {Local(later)}"));
+                // Отметка не записалась (файл занят, нет места…): этот день — позже и всё реже, остальные дни сверяются
+                // дальше. Сбои самой сверки CheckDay уже превращает в отметку с проблемой (три подряд — только по кнопке).
+                days.Add(new BackfillDay(day, Later(state, day, today, _utcNow(), "сверка не удалась: " + exception.Message, notPublished: false)));
             }
             finally
             {
@@ -231,6 +247,25 @@ public sealed class ArchiveBackfill : IDisposable
         }
 
         return new BackfillPass(id, days, null);
+    }
+
+    /// <summary>
+    /// Через сколько повторить день: архив не опубликован — через час, а у дня старше <see cref="FreshDays"/> дней — раз в
+    /// сутки; сбой — через час, потом через 2, 4… часа, не реже раза в сутки.
+    /// </summary>
+    public static TimeSpan RetryDelay(DateOnly day, DateOnly today, int failures, bool notPublished)
+    {
+        if (notPublished) return day < today.AddDays(-FreshDays) ? RetryLongest : RetryLater;
+        var hours = RetryLater.TotalHours * Math.Pow(2, Math.Clamp(failures - 1, 0, 10));
+        return TimeSpan.FromHours(Math.Min(hours, RetryLongest.TotalHours));
+    }
+
+    private static string Later(VenueState state, DateOnly day, DateOnly today, DateTime now, string why, bool notPublished)
+    {
+        var failures = (state.Retry.TryGetValue(day, out var previous) ? previous.Failures : 0) + 1;
+        var at = now + RetryDelay(day, today, failures, notPublished);
+        state.Retry[day] = (at, why, failures);
+        return $"{why}; повтор около {Local(at)}";
     }
 
     /// <summary>
@@ -342,35 +377,51 @@ public sealed class ArchiveBackfill : IDisposable
             RecordedModifiedTicks = recorded.Exists ? recorded.LastWriteTimeUtc.Ticks : null,
         };
 
-        string? problem = null;
-        if (recorded.Exists) problem = Damaged(recordedPath, "наш файл сделок дня");
-        if (problem is null && File.Exists(fillPath)) problem = Damaged(fillPath, "файл дозаполнения");
-        if (problem is not null) return Finish(dataRoot, id, mark with { Problem = problem }, fillPath);
+        if (recorded.Exists && Damaged(recordedPath) is { } damaged)
+        {
+            return Finish(dataRoot, id, mark with { Problem = $"наш файл сделок дня повреждён ({damaged}) — сверка и дозаполнение отложены" }, fillPath);
+        }
 
-        var marks = QualityMarks(dataRoot, spec, day);
+        // Дозаполнение — наше, его можно собрать заново из архива: испорченное откладывается как .bad (не удаляется).
+        string? note = null;
+        if (File.Exists(fillPath) && Damaged(fillPath) is { } fillDamaged)
+        {
+            var bad = File.Exists(fillPath + ".bad") ? $"{fillPath}.bad-{utcNow:yyyyMMddHHmmss}" : fillPath + ".bad";
+            File.Move(fillPath, bad);
+            note = $"файл дозаполнения был повреждён ({fillDamaged}), отложен как {Path.GetFileName(bad)} и собран заново";
+        }
+
         CompletenessResult result;
         ArchiveParseStats stats;
+        (long First, long Last)? span;
         long filled;
         try
         {
+            var marks = QualityMarks(dataRoot, spec, day);
             try
             {
-                (result, stats, filled) = Reconcile(dataRoot, spec, day, variant, archive, marks, Completeness.WindowUs, cancel);
+                (result, stats, span, filled) = Reconcile(dataRoot, spec, day, variant, archive, marks, Completeness.WindowUs, cancel);
             }
             catch (ArchiveOrderException)
             {
                 // Запись или архив не по порядку больше чем на окно (догрузка после долгого обрыва): весь день в памяти.
-                (result, stats, filled) = Reconcile(dataRoot, spec, day, variant, archive, marks, Completeness.WholeDay, cancel);
+                (result, stats, span, filled) = Reconcile(dataRoot, spec, day, variant, archive, marks, Completeness.WholeDay, cancel);
             }
         }
-        catch (InvalidDataException exception)
+        catch (Exception exception) when (exception is not OperationCanceledException and not OutOfMemoryException)
         {
-            // Архив прошёл проверку целостности, но не читается как архив сделок (нет CSV в ZIP и т. п.), или файл дня
-            // не читается как сегмент: отметка с причиной — после трёх подряд день сверяется только по кнопке.
-            return Finish(dataRoot, id, mark with { Problem = "не прочитано: " + exception.Message }, fillPath);
+            // Архив прошёл проверку целостности, но не читается как архив сделок, файл дня не читается, файл занят…:
+            // отметка с причиной (без дозаполнения) — после трёх подряд день сверяется только по кнопке.
+            return Finish(dataRoot, id, mark with { Problem = $"сверка не удалась: {exception.Message}" + (note is null ? string.Empty : "; " + note) }, fillPath);
         }
 
-        result = result with { Filled = filled };
+        var problem = ArchiveProblem(stats, result, span);
+        result = result with
+        {
+            Filled = filled,
+            // По часам «дозаполнено» = прежнее + записанное этой сверкой (если записано).
+            Hours = problem is null ? [.. result.Hours.Select(h => h with { Filled = h.Filled + h.Absent })] : result.Hours,
+        };
         mark = mark with
         {
             ArchiveTrades = result.ArchiveTrades,
@@ -387,11 +438,21 @@ public sealed class ArchiveBackfill : IDisposable
             Rejected = stats.Rejected,
             FinerPrice = stats.FinerPrice,
             Streamed = result.Streamed,
-            Problem = ArchiveProblem(stats, result),
+            Problem = problem,
         };
 
-        WriteReport(reportDirectory, result, mark);
-        return Finish(dataRoot, id, mark, fillPath);
+        // Сначала отметка (дозаполнение уже записано), отчёт — потом и без права сорвать сверку.
+        mark = Finish(dataRoot, id, mark, fillPath);
+        try
+        {
+            WriteReport(reportDirectory, result, mark, note);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Отчёт перепишется при следующей сверке этого дня; итог уже в completeness.jsonl.
+        }
+
+        return mark;
     }
 
     private static CompletenessMark Finish(string dataRoot, InstrumentId id, CompletenessMark mark, string fillPath)
@@ -402,8 +463,19 @@ public sealed class ArchiveBackfill : IDisposable
         return mark;
     }
 
-    /// <summary>Почему архив нельзя использовать для дозаполнения (план 4А.8); <see langword="null"/> — можно.</summary>
-    public static string? ArchiveProblem(ArchiveParseStats stats, CompletenessResult result)
+    /// <summary>Архив, начатый позже начала дня или кончившийся раньше конца больше чем на это, считается обрезанным.</summary>
+    public static readonly TimeSpan MaxEdgeGap = TimeSpan.FromHours(1);
+
+    /// <summary>Края дня проверяются у дня от стольких сделок: у живого рынка (BTCUSDT — миллионы в день) тихого часа нет.</summary>
+    public const long EdgeCheckTrades = 10_000;
+
+    /// <summary>
+    /// Почему архив нельзя использовать для дозаполнения (план 4А.8); <see langword="null"/> — можно. <paramref name="span"/>
+    /// — первая и последняя сделка архива: у BTCUSDT сделки идут каждую секунду, и архив дня от
+    /// <see cref="EdgeCheckTrades"/> сделок, который начинается позже 01:00 или кончается раньше 23:00, — обрезанный файл,
+    /// а не тихий рынок.
+    /// </summary>
+    public static string? ArchiveProblem(ArchiveParseStats stats, CompletenessResult result, (long First, long Last)? span = null)
     {
         ArgumentNullException.ThrowIfNull(stats);
         ArgumentNullException.ThrowIfNull(result);
@@ -414,20 +486,33 @@ public sealed class ArchiveBackfill : IDisposable
                    + $"(допустимо не больше {ArchiveParseStats.MaxFormatRejectedShare * 100:0.#} %), первая: {stats.FirstRejected}";
         }
 
+        if (span is { } s && result.ArchiveTrades >= EdgeCheckTrades)
+        {
+            var dayStart = Completeness.DayStartUs(result.Day);
+            var edge = MaxEdgeGap.Ticks / 10;
+            if (s.First > dayStart + edge || s.Last < dayStart + 86_400_000_000L - edge)
+            {
+                return $"архив биржи покрывает только {Clock(s.First)}–{Clock(s.Last)} UTC — похоже, файл обрезан; дозаполнение не сделано";
+            }
+        }
+
         return null;
     }
 
-    private static string? Damaged(string path, string what)
+    private static string Clock(long timeUs) => DateTime.UnixEpoch.AddTicks(timeUs * 10).ToString("HH:mm", CultureInfo.InvariantCulture);
+
+    /// <summary>Повреждение посреди файла (не оборванный хвост, как после сбоя); <see langword="null"/> — цел.</summary>
+    private static string? Damaged(string path)
     {
         var scan = SegmentReader.Scan(path);
-        return scan.Problem is { } problem && !SegmentReader.IsUnfinished(problem) ? $"{what} повреждён ({problem}) — сверка и дозаполнение отложены" : null;
+        return scan.Problem is { } problem && !SegmentReader.IsUnfinished(problem) ? problem : null;
     }
 
     /// <summary>
     /// Одна сверка: сделки архива, которых нет ни в записи, ни в прежнем дозаполнении, копятся во временном файле и
     /// становятся дозаполнением, только если архив разобран (не больше 0,1 % строк в неверном формате).
     /// </summary>
-    private static (CompletenessResult Result, ArchiveParseStats Stats, long Filled) Reconcile(
+    private static (CompletenessResult Result, ArchiveParseStats Stats, (long First, long Last)? Span, long Filled) Reconcile(
         string dataRoot, InstrumentSpec spec, DateOnly day, string variant, DownloadedArchive archive, IReadOnlyList<MarkInterval> marks, long windowUs, CancellationToken cancel)
     {
         var id = spec.Id;
@@ -435,21 +520,25 @@ public sealed class ArchiveBackfill : IDisposable
         using var writer = TradeFillWriter.Begin(dataRoot, id, day, variant);
         var sink = new FillSink(spec, writer, windowUs);
         CompletenessResult result;
+        long first = long.MaxValue, last = long.MinValue;
         using (var file = new FileStream(archive.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16))
         {
             var trades = TradeArchives.Read(spec, file, stats).Select(t =>
             {
                 cancel.ThrowIfCancellationRequested();
+                first = Math.Min(first, t.TimeUs);
+                last = Math.Max(last, t.TimeUs);
                 return t;
             });
             result = Completeness.Reconcile(spec, day, trades, stats, Ours(dataRoot, id, day, variant), marks, sink.Add, windowUs, archive.Source.ToString(), archive.Check);
         }
 
+        (long, long)? span = first <= last ? (first, last) : null;
         sink.Flush();
-        if (ArchiveProblem(stats, result) is not null) return (result, stats, 0); // временный файл удалит Dispose
+        if (ArchiveProblem(stats, result, span) is not null) return (result, stats, span, 0); // временный файл удалит Dispose
         cancel.ThrowIfCancellationRequested();
         var commit = writer.Commit();
-        return (result, stats, commit.Records);
+        return (result, stats, span, commit.Records);
     }
 
     /// <summary>Наши сделки дня для сверки: запись и прежнее дозаполнение одним потоком по времени.</summary>
@@ -491,7 +580,10 @@ public sealed class ArchiveBackfill : IDisposable
 
     /// <summary>
     /// Отметки качества потока сделок, задевающие день: из <c>events.qbm</c> прошлого, этого и следующего дня (отметка
-    /// закрывается позже, чем открылась). Открытая отметка без закрытия длится до следующей отметки потока.
+    /// закрывается позже, чем открылась; открытая и закрытая — одна отметка с концом). «Синхронизация» при подключении
+    /// потока сделок — не пропуск (её никто не закрывает), она не берётся. Отметка без конца остаётся без конца: сверка
+    /// считает, что она длится до первой нашей сделки после её начала. Не прочитались — пропуски этих часов будут
+    /// «необъяснёнными», и это видно в отчёте.
     /// </summary>
     public static IReadOnlyList<MarkInterval> QualityMarks(string dataRoot, InstrumentSpec spec, DateOnly day)
     {
@@ -504,28 +596,21 @@ public sealed class ArchiveBackfill : IDisposable
             if (!File.Exists(path)) continue;
             try
             {
-                events.AddRange(SegmentReader.ReadEvents(path).OfType<QualityEvent>().Where(q => q.Stream == stream && q.State != StreamState.Normal));
+                events.AddRange(SegmentReader.ReadEvents(path).OfType<QualityEvent>().Where(q => q.Stream == stream && q.State is not (StreamState.Normal or StreamState.Syncing)));
             }
-            catch (Exception e) when (e is IOException or InvalidDataException)
+            catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException)
             {
-                // Отметки не прочитались — пропуски этих часов окажутся «необъяснёнными», и их будет видно в отчёте.
+                // Файл событий не читается: отметок этого дня нет.
             }
         }
 
-        var starts = events.Select(q => q.FromUs).Distinct().Order().ToList();
         var dayStart = Completeness.DayStartUs(day);
         var dayEnd = dayStart + 86_400_000_000L;
         var list = new List<MarkInterval>();
         foreach (var group in events.GroupBy(q => (q.State, q.FromUs)))
         {
             var from = group.Key.FromUs;
-            long? to = group.Max(q => q.ToUs);
-            if (to is null)
-            {
-                var next = starts.FirstOrDefault(s => s > from);
-                to = next > from ? next : null;
-            }
-
+            var to = group.Max(q => q.ToUs);
             if (from > dayEnd + Completeness.MarkSlackUs || (to is { } end && end < dayStart - Completeness.MarkSlackUs)) continue;
             list.Add(new MarkInterval(from, to));
         }
@@ -543,7 +628,7 @@ public sealed class ArchiveBackfill : IDisposable
     public static string SummaryPath(string reportDirectory, DateOnly day)
         => Path.Combine(reportDirectory, $"completeness-{day:yyyy-MM-dd}.md");
 
-    private static void WriteReport(string reportDirectory, CompletenessResult result, CompletenessMark mark)
+    private static void WriteReport(string reportDirectory, CompletenessResult result, CompletenessMark mark, string? note)
     {
         var text = new StringBuilder(Completeness.ToMarkdown(result));
         text.AppendLine();
@@ -561,6 +646,7 @@ public sealed class ArchiveBackfill : IDisposable
         }
 
         if (!result.Streamed) text.AppendLine().AppendLine("Порядок времени нарушен больше чем на 10 минут — день сверен целиком в памяти.");
+        if (note is not null) text.AppendLine().AppendLine(CultureInfo.InvariantCulture, $"Внимание: {note}.");
         Write(ReportPath(reportDirectory, result.Instrument, result.Day), text.ToString());
     }
 
@@ -641,9 +727,10 @@ public sealed class ArchiveBackfill : IDisposable
         ArgumentNullException.ThrowIfNull(pass);
         var parts = new List<string>();
         var latest = CompletenessLog.Latest(_dataRoot, pass.Instrument);
-        if (latest.Count > 0)
+        var checkedDays = latest.Where(p => p.Value.Problem is null).ToList();
+        if (checkedDays.Count > 0)
         {
-            var (day, mark) = latest.MaxBy(p => p.Key);
+            var (day, mark) = checkedDays.MaxBy(p => p.Key);
             parts.Add($"сверка с архивом: {day:dd.MM} — {Describe(mark)} · отчёт {Path.GetFileName(SummaryPath(_reports, day))}");
         }
         else
@@ -651,8 +738,14 @@ public sealed class ArchiveBackfill : IDisposable
             parts.Add("сверка с архивом: сверенных дней пока нет");
         }
 
-        var waiting = pass.Days.Where(d => d.Mark is null).Take(3).Select(d => $"{d.Day:dd.MM} — {d.Text}").ToList();
-        if (waiting.Count > 0) parts.Add("ждут: " + string.Join("; ", waiting) + (pass.Days.Count(d => d.Mark is null) > waiting.Count ? " …" : string.Empty));
+        var problems = latest.Where(p => p.Value.Problem is not null).OrderByDescending(p => p.Key).ToList();
+        if (problems.Count > 0)
+        {
+            parts.Add("ПРОБЛЕМЫ: " + string.Join("; ", problems.Take(3).Select(p => $"{p.Key:dd.MM} — {p.Value.Problem}")) + (problems.Count > 3 ? $" … (всего дней: {problems.Count})" : string.Empty));
+        }
+
+        var waiting = pass.Days.Where(d => d.Mark is null).ToList();
+        if (waiting.Count > 0) parts.Add("ждут: " + string.Join("; ", waiting.Take(3).Select(d => $"{d.Day:dd.MM} — {d.Text}")) + (waiting.Count > 3 ? $" … (всего дней: {waiting.Count})" : string.Empty));
         if (pass.Stopped is { } stopped) parts.Add("проход остановлен: " + stopped);
         return string.Join(" · ", parts);
     }
@@ -666,7 +759,11 @@ public sealed class ArchiveBackfill : IDisposable
 
     private static string Relative(string dataRoot, string path) => Path.GetRelativePath(dataRoot, path).Replace('\\', '/');
 
-    private static string Local(DateTime utc) => utc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture);
+    private static string Local(DateTime utc)
+    {
+        var local = utc.ToLocalTime();
+        return local.ToString(local.Date == DateTime.Now.Date ? "HH:mm" : "dd.MM HH:mm", CultureInfo.InvariantCulture);
+    }
 
     /// <summary>Остатки прерванных скачиваний (каждый проход качает заново; между проходами там пусто).</summary>
     private void CleanTemp()

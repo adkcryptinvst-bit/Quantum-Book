@@ -283,7 +283,8 @@ public static class TradeArchives
             fraction = long.Parse(digits, NumberStyles.None, CultureInfo.InvariantCulture);
         }
 
-        timeUs = checked((seconds * 1_000_000) + fraction);
+        if (seconds > (long.MaxValue - fraction) / 1_000_000) return false; // такой строки быть не может — не исключение, а отказ
+        timeUs = (seconds * 1_000_000) + fraction;
         return true;
     }
 }

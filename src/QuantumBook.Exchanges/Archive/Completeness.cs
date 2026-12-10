@@ -57,10 +57,11 @@ public sealed record MissingRange(long FromUs, long ToUs, long Count, MissingRea
 public sealed record MissingTotal(MissingReason Reason, long Ranges, long Trades);
 
 /// <summary>
-/// Час дня: сделок в архиве, совпало с нашей записью, закрыто дозаполнением (прежним и этим), наших лишних,
-/// расхождений.
+/// Час дня: сделок в архиве, совпало с нашей записью, наших лишних, расхождений; закрыто дозаполнением
+/// (<paramref name="Filled"/>: сверка считает прежнее, а тот, кто записал дозаполнение, добавляет записанное) и нет ни в
+/// записи, ни в прежнем дозаполнении (<paramref name="Absent"/>).
 /// </summary>
-public sealed record HourCompleteness(int Hour, long Archive, long Matched, long Extra, long Mismatched, long Filled = 0)
+public sealed record HourCompleteness(int Hour, long Archive, long Matched, long Extra, long Mismatched, long Filled = 0, long Absent = 0)
 {
     /// <summary>Нет в нашей записи (из них закрыто дозаполнением — <see cref="Filled"/>).</summary>
     public long Missing => Archive - Matched;
@@ -254,6 +255,7 @@ public static class Completeness
         private readonly long[] _hourExtra = new long[24];
         private readonly long[] _hourMismatched = new long[24];
         private readonly long[] _hourFilled = new long[24];
+        private readonly long[] _hourAbsent = new long[24];
         private readonly List<MissingRange> _largest = [];
         private readonly Dictionary<MissingReason, (long Ranges, long Trades)> _reasons = [];
         private bool _oursLeft = true;
@@ -280,6 +282,15 @@ public static class Completeness
 
             var hour = HourOf(trade.TimeUs);
             if (hour < 0) return;
+
+            // Повтор строки архива (тот же номер уже совпал, был дозаполнен или ушёл в дозаполнение в этой сверке): не
+            // считается второй сделкой и второй раз в дозаполнение не идёт.
+            if (_done.Contains(trade.Key) && !_recorded.ContainsKey(trade.Key) && !_fill.ContainsKey(trade.Key))
+            {
+                _duplicates++;
+                return;
+            }
+
             _total++;
             _hourArchive[hour]++;
             if (_recorded.Remove(trade.Key, out var mine))
@@ -303,15 +314,17 @@ public static class Completeness
             if (_fill.Remove(trade.Key, out var filled))
             {
                 _filledBefore++;
+                _hourFilled[hour]++;
                 Done(trade.Key, filled.TimeUs);
             }
             else
             {
                 _absent++;
+                _hourAbsent[hour]++;
+                Done(trade.Key, trade.TimeUs);
                 missing?.Invoke(trade);
             }
 
-            _hourFilled[hour]++;
             _open = _open is { } o ? (o.FromUs, trade.TimeUs, o.Count + 1, o.Before) : (trade.TimeUs, trade.TimeUs, 1, _lastMatched);
         }
 
@@ -409,8 +422,16 @@ public static class Completeness
             var to = after?.TimeUs ?? toUs;
             foreach (var mark in marks)
             {
-                var markTo = mark.ToUs ?? long.MaxValue;
-                if (mark.FromUs - MarkSlackUs <= to && markTo + MarkSlackUs >= from) return MissingReason.Marked;
+                if (mark.FromUs > to + MarkSlackUs) continue;
+                if (mark.ToUs is { } markTo)
+                {
+                    if (markTo >= from - MarkSlackUs) return MissingReason.Marked;
+                    continue;
+                }
+
+                // Отметка без конца (запись остановилась, не закрыв её) длится до первой нашей сделки после её начала:
+                // если перед пропуском была наша сделка позже начала отметки, отметка к пропуску уже не относится.
+                if (before is not { } prior || mark.FromUs >= prior.TimeUs - MarkSlackUs) return MissingReason.Marked;
             }
 
             if (before is not { } b || after is not { } a) return MissingReason.Outside;
@@ -444,7 +465,7 @@ public static class Completeness
             Duplicates = _duplicates,
             RecordFromUs = _firstUs,
             RecordToUs = _lastUs,
-            Hours = [.. Enumerable.Range(0, 24).Select(h => new HourCompleteness(h, _hourArchive[h], _hourMatched[h], _hourExtra[h], _hourMismatched[h], _hourFilled[h]))],
+            Hours = [.. Enumerable.Range(0, 24).Select(h => new HourCompleteness(h, _hourArchive[h], _hourMatched[h], _hourExtra[h], _hourMismatched[h], _hourFilled[h], _hourAbsent[h]))],
             LargestMissing = [.. _largest.OrderBy(r => r.FromUs)],
             MissingRanges = _ranges,
             ByReason = [.. _reasons.OrderBy(p => p.Key).Select(p => new MissingTotal(p.Key, p.Value.Ranges, p.Value.Trades))],
