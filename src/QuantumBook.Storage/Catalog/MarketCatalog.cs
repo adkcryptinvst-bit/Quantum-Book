@@ -76,8 +76,11 @@ public sealed record CatalogSummary(
     DateTime? RefreshedUtc,
     DateTime? FullCheckUtc);
 
-/// <summary>Итог одной проверки.</summary>
-public sealed record CatalogRefresh(bool Full, int Files, int Scanned, int Hashed, int Removed, IReadOnlyList<string> Problems, TimeSpan Took, CatalogSummary Summary);
+/// <summary>
+/// Итог одной проверки. <paramref name="Loose"/> — временные файлы и остатки пересборки, найденные при обходе (в таблицу
+/// файлов не входят; их первыми убирает бюджет диска, <see cref="DiskBudget"/>).
+/// </summary>
+public sealed record CatalogRefresh(bool Full, int Files, int Scanned, int Hashed, int Removed, IReadOnlyList<string> Problems, TimeSpan Took, CatalogSummary Summary, IReadOnlyList<CatalogLoose>? Loose = null);
 
 /// <summary>Категории файлов папки данных.</summary>
 public static class CatalogCategory
@@ -342,6 +345,7 @@ public sealed class MarketCatalog : IDisposable
         var usage = new Dictionary<string, (long Files, long Bytes)>(StringComparer.Ordinal);
         var problems = new List<string>();
         var specFiles = new List<(string Relative, FileInfo Info)>();
+        var loose = new List<CatalogLoose>();
         int scanned = 0, hashed = 0, files = 0;
 
         foreach (var info in Walk())
@@ -354,6 +358,11 @@ public sealed class MarketCatalog : IDisposable
                 var category = OtherCategory(relative);
                 var (count, bytes) = usage.GetValueOrDefault(category);
                 usage[category] = (count + 1, bytes + info.Length);
+                if (DiskBudget.IsOwnedTemp(relative))
+                {
+                    loose.Add(new CatalogLoose(relative, category, info.Length, info.LastWriteTimeUtc));
+                }
+
                 continue;
             }
 
@@ -410,7 +419,7 @@ public sealed class MarketCatalog : IDisposable
 
         var summary = ComputeSummary();
         Volatile.Write(ref _summary, summary);
-        return new CatalogRefresh(full, files, scanned, hashed, removed, problems, Stopwatch.GetElapsedTime(started), summary);
+        return new CatalogRefresh(full, files, scanned, hashed, removed, problems, Stopwatch.GetElapsedTime(started), summary, loose);
     }
 
     private IEnumerable<FileInfo> Walk()
@@ -934,6 +943,20 @@ public sealed class MarketCatalog : IDisposable
         return null;
     }
 
+    /// <summary>Файл рынка по пути от папки данных (разделитель <c>/</c>): вид, инструмент, день.</summary>
+    public static bool TryClassify(string relative, out CatalogKind kind, out InstrumentId instrument, out DateOnly day)
+    {
+        ArgumentNullException.ThrowIfNull(relative);
+        if (relative.Split('/').Any(p => p is "" or "." or "..") || Classify(relative) is not { } place)
+        {
+            (kind, instrument, day) = (default, default, default);
+            return false;
+        }
+
+        (kind, instrument, day) = (place.Kind, place.Instrument, place.Day);
+        return true;
+    }
+
     private static string OtherCategory(string relative)
     {
         var parts = relative.Split('/');
@@ -947,7 +970,7 @@ public sealed class MarketCatalog : IDisposable
             "fixtures" => CatalogCategory.Fixtures,
             "tmp" => CatalogCategory.Temp,
             ".rebuild" => CatalogCategory.Rebuild,
-            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName) => CatalogCategory.Instruments,
+            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName || name == RemovalHistory.FileName) => CatalogCategory.Instruments,
             _ when parts.Length == 4 && name == "rebuild.json" => CatalogCategory.Rebuild,
             _ => CatalogCategory.Other,
         };

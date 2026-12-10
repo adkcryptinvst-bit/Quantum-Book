@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using QuantumBook.MarketData.Events;
 using QuantumBook.MarketData.Instruments;
 using QuantumBook.MarketData.Pipeline;
+using QuantumBook.Storage.Catalog;
 using ZstdSharp;
 
 namespace QuantumBook.Storage.RawJournal;
@@ -212,7 +213,7 @@ public sealed class RawJournalWriter : IRawFrameSink, IAsyncDisposable
         {
             _lastRetentionAt = _time.GetTimestamp();
             var today = DateOnly.FromDateTime(_time.GetUtcNow().UtcDateTime);
-            var deleted = RawJournalRetention.DeleteOlderThan(_dataRoot, _instrument, today, _options.KeepDays, _file is null ? null : _day);
+            var deleted = RawJournalRetention.DeleteOlderThan(_dataRoot, _instrument, today, _options.KeepDays, _file is null ? null : _day, _time.GetUtcNow().UtcDateTime);
             lock (_statusLock) _deleted += deleted;
         }
     }
@@ -339,9 +340,11 @@ public static class RawJournalRetention
 {
     /// <summary>
     /// Удаляет файлы дней старше <paramref name="keepDays"/> (сегодняшний день считается первым). Файл, в который
-    /// сейчас идёт запись (<paramref name="writing"/>), не трогается никогда.
+    /// сейчас идёт запись (<paramref name="writing"/>), не трогается никогда. Перед удалением — отметка в
+    /// <c>removed.jsonl</c> инструмента (<see cref="RemovalHistory"/>, причина «срок»); не записалась — файл остаётся до
+    /// следующего раза.
     /// </summary>
-    public static int DeleteOlderThan(string dataRoot, InstrumentId id, DateOnly today, int keepDays, DateOnly? writing = null)
+    public static int DeleteOlderThan(string dataRoot, InstrumentId id, DateOnly today, int keepDays, DateOnly? writing = null, DateTime? utcNow = null)
     {
         var deleted = 0;
         var oldestKept = today.AddDays(-(keepDays - 1));
@@ -350,6 +353,11 @@ public static class RawJournalRetention
             if (day >= oldestKept || day == writing) continue;
             try
             {
+                // Файл открыт кем-то ещё или только для чтения — отметка не пишется зря при каждом повторе.
+                if (File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly)) continue;
+                using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete);
+                var relative = Path.GetRelativePath(dataRoot, path).Replace('\\', '/');
+                RemovalHistory.Append(dataRoot, id, new RemovedFile(utcNow ?? DateTime.UtcNow, relative, CatalogCategory.Journal, day, probe.Length, null, RemovalHistory.Age));
                 File.Delete(path);
                 deleted++;
             }

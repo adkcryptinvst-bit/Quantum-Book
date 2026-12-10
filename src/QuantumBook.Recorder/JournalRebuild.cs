@@ -79,36 +79,101 @@ public static class JournalRebuild
         {
             if (day >= today) continue;
             if (marks.TryGetValue(day, out var mark) && mark.Done) continue;
-            if (File.GetLastWriteTimeUtc(journal) > utcNow - QuietPeriod) continue;
-            var dir = SegmentFormat.DayDirectory(dataRoot, id, day);
-            var files = Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
-            var segments = files.Where(IsSegment).ToList();
-            if (segments.Any(f => File.GetLastWriteTimeUtc(f) > utcNow - QuietPeriod)) continue;
-
-            // Копии от соединения, прерванного сбоем: пересборка этого инструмента сейчас не идёт.
-            foreach (var stale in files.Where(f => f.EndsWith(SegmentMerge.MergedSuffix, StringComparison.Ordinal))) DeleteFileQuietly(stale);
-            if (mark is not null)
+            try
             {
-                plan.Add(new RebuildDay(day, mark.BeforeRecvUs));
-                continue;
+                PlanDay(dataRoot, id, day, journal, mark, utcNow, plan);
             }
-
-            var starts = segments.Select(FirstRecvUs).ToList();
-            if (starts.All(t => t is null))
+            catch (IOException e) when (e is FileNotFoundException or DirectoryNotFoundException || (e.HResult & 0xFFFF) is 32 or 33)
             {
-                plan.Add(new RebuildDay(day, null));
-                continue;
+                // Файл дня исчез или занят прямо сейчас (бюджет диска, срок журнала) — день решится в следующий раз.
+                // Прочие ошибки чтения выходят наружу и видны строкой пересборки.
             }
-
-            // Файл, начатый позже начала журнала больше чем на минуту, — живая запись без пересобранной части: граница —
-            // самое раннее такое начало. Файлы, уже начатые с начала журнала, соединение пропустит.
-            var journalStart = RawJournalReader.Read(journal).Select(r => (long?)r.RecvTimeUs).FirstOrDefault();
-            if (journalStart is not { } first) continue;
-            var late = starts.Where(t => t is { } start && start - first > MinimumPartUs).Min();
-            if (late is { } cut) plan.Add(new RebuildDay(day, cut));
         }
 
         return plan;
+    }
+
+    private static void PlanDay(string dataRoot, InstrumentId id, DateOnly day, string journal, RebuildMark? mark, DateTime utcNow, List<RebuildDay> plan)
+    {
+        if (File.GetLastWriteTimeUtc(journal) > utcNow - QuietPeriod) return;
+        var dir = SegmentFormat.DayDirectory(dataRoot, id, day);
+        var files = Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
+        var segments = files.Where(IsSegment).ToList();
+        if (segments.Any(f => File.GetLastWriteTimeUtc(f) > utcNow - QuietPeriod)) return;
+
+        // Копии от соединения, прерванного сбоем: пересборка этого инструмента сейчас не идёт.
+        foreach (var stale in files.Where(f => f.EndsWith(SegmentMerge.MergedSuffix, StringComparison.Ordinal))) DeleteFileQuietly(stale);
+        if (mark is not null)
+        {
+            plan.Add(new RebuildDay(day, mark.BeforeRecvUs));
+            return;
+        }
+
+        var starts = segments.Select(FirstRecvUs).ToList();
+        if (starts.All(t => t is null))
+        {
+            plan.Add(new RebuildDay(day, null));
+            return;
+        }
+
+        // Файл, начатый позже начала журнала больше чем на минуту, — живая запись без пересобранной части: граница —
+        // самое раннее такое начало. Файлы, уже начатые с начала журнала, соединение пропустит.
+        var journalStart = RawJournalReader.Read(journal).Select(r => (long?)r.RecvTimeUs).FirstOrDefault();
+        if (journalStart is not { } first) return;
+        var late = starts.Where(t => t is { } start && start - first > MinimumPartUs).Min();
+        if (late is { } cut) plan.Add(new RebuildDay(day, cut));
+    }
+
+    /// <summary>
+    /// Дни журнала, которые хранилище уже содержит целиком, — только их бюджет диска может удалить (план 4А.7): пересборка
+    /// отметила день перенесённым, или каждый файл дня начат не позже минуты от начала журнала (живая запись с начала
+    /// журнала этого дня). Всё, что решить не удалось — нет файлов дня, файл или журнал не читается, перенос прерван, —
+    /// не входит. Отметки пересборки были испорчены (<c>rebuild.json.bad</c>) — не входит ни один день: прерванный перенос
+    /// без отметки не отличить от полного. В отличие от <see cref="Plan"/> ничего не откладывает и ничего не удаляет.
+    /// <paramref name="cache"/> — решения по дням без отметок по размерам и времени файлов: прошлые дни не меняются, и их
+    /// первые блоки не читаются каждые 10 минут заново.
+    /// </summary>
+    public static IReadOnlySet<DateOnly> Settled(string dataRoot, InstrumentId id, DateOnly today, IDictionary<(InstrumentId, DateOnly), (string Key, bool Settled)>? cache = null)
+    {
+        var settled = new HashSet<DateOnly>();
+        var bad = RebuildMarks.PathOf(dataRoot, id) + ".bad";
+        if (File.Exists(bad)) return settled;
+        var marks = RebuildMarks.Read(dataRoot, id);
+        if (File.Exists(bad)) return settled; // испорчены только что
+        foreach (var (day, journal) in RawJournalReader.Files(dataRoot, id))
+        {
+            if (day >= today) continue;
+            if (marks.TryGetValue(day, out var mark))
+            {
+                if (mark.Done) settled.Add(day);
+                continue;
+            }
+
+            try
+            {
+                var dir = SegmentFormat.DayDirectory(dataRoot, id, day);
+                var segments = Directory.Exists(dir) ? Directory.GetFiles(dir).Where(IsSegment).Order(StringComparer.Ordinal).ToList() : [];
+                if (segments.Count == 0) continue;
+                var key = string.Join("|", segments.Prepend(journal).Select(f => new FileInfo(f)).Select(f => $"{f.Name}:{f.Length}:{f.LastWriteTimeUtc.Ticks}"));
+                if (cache is not null && cache.TryGetValue((id, day), out var known) && known.Key == key)
+                {
+                    if (known.Settled) settled.Add(day);
+                    continue;
+                }
+
+                var starts = segments.Select(FirstRecvUs).ToList();
+                var journalStart = starts.Any(t => t is null) ? null : RawJournalReader.Read(journal).Select(r => (long?)r.RecvTimeUs).FirstOrDefault();
+                var whole = journalStart is { } first && starts.All(t => t!.Value - first <= MinimumPartUs);
+                if (cache is not null) cache[(id, day)] = (key, whole);
+                if (whole) settled.Add(day);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)
+            {
+                // Не решить — день остаётся.
+            }
+        }
+
+        return settled;
     }
 
     private static bool IsSegment(string path) => path.EndsWith(".qbt", StringComparison.Ordinal) || path.EndsWith(".qbb", StringComparison.Ordinal) || path.EndsWith(".qbm", StringComparison.Ordinal);

@@ -74,7 +74,16 @@ public sealed class RecorderTests
                 null),
             "проверка: файлов рынка 46",
             false,
-            null),
+            null,
+            new BudgetSnapshot(
+                236_045_000,
+                300L << 30,
+                410L << 30,
+                BudgetLevel.Normal,
+                false,
+                false,
+                [new BudgetLine("сырой журнал Binance BTCUSDT 12.11.2026", 2_400_000_000)],
+                [new BudgetLine("временные tmp/x.part", 10, new DateTime(2026, 12, 10, 1, 0, 0, DateTimeKind.Utc), "файл занят")])),
     };
 
     [Fact]
@@ -241,6 +250,63 @@ public sealed class RecorderTests
     }
 
     [Fact]
+    public void Снимок_записи_старше_бюджета_читается_без_него()
+    {
+        var json = System.Text.Json.Nodes.JsonNode.Parse(RecorderProtocol.Serialize(new RecorderResponse { Ok = true, Snapshot = Sample() }))!;
+        Assert.True(json["snapshot"]!["storage"]!.AsObject().Remove("budget"));
+
+        var parsed = RecorderProtocol.ParseResponse(System.Text.Encoding.UTF8.GetBytes(json.ToJsonString()));
+
+        Assert.Null(parsed!.Snapshot!.Storage!.Budget);
+        Assert.Equivalent(Sample().Storage!.Summary, parsed.Snapshot.Storage.Summary, strict: true);
+    }
+
+    [Fact]
+    public void Удаление_по_датам_только_когда_часы_ПК_сходятся_с_биржей()
+    {
+        var now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+        var nowUs = (now - DateTime.UnixEpoch).Ticks / 10;
+
+        Assert.Null(MarketHost.ClockProblem(now, nowUs, [12.5, null]));
+        Assert.Equal("нет замера часов биржи (нет связи)", MarketHost.ClockProblem(now, nowUs, [null, null]));
+        Assert.Equal("нет замера часов биржи (нет связи)", MarketHost.ClockProblem(now, nowUs, []));
+
+        // Часы ПК ушли вперёд после запуска записи: часы записи и смещение биржи этого не видят, а разница видна.
+        Assert.Equal("часы ПК расходятся с биржей на 2 ч", MarketHost.ClockProblem(now.AddHours(2), nowUs, [0.0]));
+
+        // Часы ПК были неверны уже при запуске записи: видно по смещению биржи.
+        Assert.Equal("часы ПК расходятся с биржей на 40 ч", MarketHost.ClockProblem(now, nowUs, [-40 * 3_600_000.0]));
+        Assert.Null(MarketHost.ClockProblem(now, nowUs, [-59 * 60_000.0]));
+    }
+
+    [Fact]
+    public void Строки_бюджета_диска()
+    {
+        var budget = new BudgetSnapshot(96L << 30, 100L << 30, 15L << 30, BudgetLevel.Critical, true, false,
+            [new BudgetLine("сырой журнал Binance BTCUSDT 12.11.2026", 2L << 30)],
+            [new BudgetLine("стакан Bybit BTCUSDT 01.10.2026 book-diff.qbb", 1L << 30, new DateTime(2026, 12, 10, 1, 0, 0, DateTimeKind.Utc)), new BudgetLine("временные tmp/x.part", 10, null, "файл занят")]);
+
+        var text = StorageText.Budget(budget);
+
+        Assert.StartsWith("Бюджет: 96 из 100 ГБ (96 %) · свободно на диске 15 ГБ", text, StringComparison.Ordinal);
+        Assert.Contains("Занято ≥ 95 %: удаляется самое старое из разрешённого до 90 %", text, StringComparison.Ordinal);
+        Assert.Contains("МАЛО МЕСТА НА ДИСКЕ: свободно меньше 20 ГБ", text, StringComparison.Ordinal);
+        Assert.Contains("Первым при нехватке места уйдёт: сырой журнал Binance BTCUSDT 12.11.2026 (2,0 ГБ)", text, StringComparison.Ordinal);
+        Assert.Contains("Удалено по бюджету: стакан Bybit BTCUSDT 01.10.2026 book-diff.qbb ", text, StringComparison.Ordinal);
+        Assert.Contains("временные tmp/x.part — НЕ УДАЛЁН: файл занят", text, StringComparison.Ordinal);
+
+        var exceeded = StorageText.Budget(budget with { Exceeded = true, LowDisk = false, Next = [], Recent = [], FreeBytes = null, Error = "ошибка: журнал не читается" });
+        Assert.Contains("БЮДЖЕТ ПРЕВЫШЕН", exceeded, StringComparison.Ordinal);
+        Assert.Contains("свободное место на диске неизвестно", exceeded, StringComparison.Ordinal);
+        Assert.Contains("При нехватке места удалять пока нечего", exceeded, StringComparison.Ordinal);
+        Assert.Contains("Бюджет: ошибка: журнал не читается", exceeded, StringComparison.Ordinal);
+        Assert.DoesNotContain("МАЛО МЕСТА", exceeded, StringComparison.Ordinal);
+
+        var warning = StorageText.Budget(budget with { UsedBytes = 80L << 30, Level = BudgetLevel.Warning, LowDisk = false });
+        Assert.Contains("Занято ≥ 80 %: при 95 % начнётся удаление", warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Проверка_каталога_видна_в_снимке_записи_и_сбой_тоже()
     {
         var root = Path.Combine(Path.GetTempPath(), "qb-host-" + Guid.NewGuid().ToString("N"));
@@ -266,6 +332,10 @@ public sealed class RecorderTests
                 Assert.False(host.Storage.Running);
                 Assert.NotNull(host.Storage.Summary?.FullCheckUtc);
                 Assert.StartsWith("полная проверка: файлов рынка 0", host.Storage.Status, StringComparison.Ordinal);
+                var budget = host.Storage.Budget;
+                Assert.NotNull(budget);
+                Assert.Equal((300L << 30, BudgetLevel.Normal, false, null), (budget.BudgetBytes, budget.Level, budget.Exceeded, budget.Error));
+                Assert.Equal(host.Storage.Summary!.TotalBytes, budget.UsedBytes);
                 Assert.Same(host.Storage, SnapshotBuilder.Build(host, new RecorderIdentity("dev", 0, "x", 1, 0), true, true, null, false).Storage);
             }
 

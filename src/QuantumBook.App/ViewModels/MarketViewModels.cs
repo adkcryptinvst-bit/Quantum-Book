@@ -386,7 +386,8 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
                + (s.FullCheckUtc is { } fullCheck ? $", полностью {fullCheck.ToLocalTime():dd.MM HH:mm}" : ", полной проверки ещё не было")
                + (categories.Length > 0 ? "\n" + categories : string.Empty)
                + (storage.Status is { Length: > 0 } status ? "\n" + char.ToUpper(status[0], Format.Russian) + status[1..] : string.Empty)
-               + (storage.Recovered is { } recovered ? "\nКаталог: " + recovered : string.Empty);
+               + (storage.Recovered is { } recovered ? "\nКаталог: " + recovered : string.Empty)
+               + (storage.Budget is { } budget ? "\n" + Recorder.StorageText.Budget(budget) : string.Empty);
     }
 
     private static VenueRow Build(VenueSnapshot venue, long nowUs)
