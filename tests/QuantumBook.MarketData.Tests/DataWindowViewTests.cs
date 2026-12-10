@@ -404,7 +404,7 @@ public sealed class DataWindowViewTests : IDisposable
 
         File.WriteAllText(BudgetConfirmation.PathOf(data), "{ испорчен");
         var broken = BudgetConfirmation.Read(data, 300 * Gb, Now)!;
-        Assert.Equal((300 * Gb, 0), (broken.BudgetBytes, broken.Paths.Count)); // одна проверка ничего не удалит из-за бюджета
+        Assert.Equal((300 * Gb, 0), (broken.BudgetBytes, broken.Paths.Count)); // подтверждено «ничего»: непоказанное не удалится
         Assert.True(File.Exists(BudgetConfirmation.PathOf(data) + ".bad"));
         Assert.Null(BudgetConfirmation.Read(data, 300 * Gb, Now));
     }
