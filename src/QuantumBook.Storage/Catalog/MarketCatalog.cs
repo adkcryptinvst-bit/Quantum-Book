@@ -34,7 +34,8 @@ public enum CatalogSource
 /// Файл рынка в каталоге. <paramref name="Path"/> — от папки данных, разделитель <c>/</c>. <paramref name="Head"/> —
 /// SHA-256 первых 64 КБ: если начало файла другое (файл заменён, например пересборкой спереди), прошлый итог
 /// не продолжается, файл проверяется заново целиком. <paramref name="ShaBytes"/> — размер, на котором снят образец
-/// <paramref name="Sha256"/> закрытого дня.
+/// <paramref name="Sha256"/> закрытого дня. <paramref name="MissingSinceUtc"/> — файл закрытого дня пропал с диска без
+/// отметки удаления (с этого времени): строка и образец SHA-256 остаются, вернувшийся файл сверяется с образцом (TD31).
 /// </summary>
 public sealed record CatalogFile(
     string Path,
@@ -55,7 +56,8 @@ public sealed record CatalogFile(
     string? Sha256,
     DateTime CheckedUtc,
     string? Head,
-    long? ShaBytes = null);
+    long? ShaBytes = null,
+    DateTime? MissingSinceUtc = null);
 
 /// <summary>Интервал из отметки качества (<c>events.qbm</c>): пропуск, обрыв, синхронизация и т. п.</summary>
 public sealed record CatalogGap(InstrumentId Instrument, DateOnly Day, string Stream, StreamState State, long FromUs, long? ToUs, string Reason, bool? Recovered);
@@ -134,7 +136,7 @@ public static class CatalogCategory
 public sealed class MarketCatalog : IDisposable
 {
     public const string FileName = "market.db";
-    public const int SchemaVersion = 2;
+    public const int SchemaVersion = 3;
 
     /// <summary>День закрыт, когда он прошёл (UTC) и файл не менялся столько: поздние события после полуночи уже записаны.</summary>
     public static readonly TimeSpan CloseAfter = TimeSpan.FromMinutes(10);
@@ -143,7 +145,10 @@ public sealed class MarketCatalog : IDisposable
     private readonly string _path;
     private readonly TimeProvider _time;
     private readonly object _gate = new();
+    private readonly object _readGate = new();
     private SqliteConnection _connection;
+    private SqliteConnection? _reader; // только под _readGate
+    private bool _disposed; // только под _readGate
     private CatalogSummary _summary;
 
     private MarketCatalog(string dataRoot, string path, SqliteConnection connection, TimeProvider time, string? recovered)
@@ -220,6 +225,7 @@ public sealed class MarketCatalog : IDisposable
             if (check != "ok") throw new InvalidDataException($"проверка SQLite: {check}");
             var version = Convert.ToInt64(Scalar(connection, "PRAGMA user_version;"), CultureInfo.InvariantCulture);
             if (version == 0) CreateSchema(connection);
+            else if (version == 2) MigrateFrom2(connection);
             else if (version != SchemaVersion) throw new InvalidDataException($"версия каталога {version}, программа знает {SchemaVersion}");
             return connection;
         }
@@ -253,7 +259,9 @@ public sealed class MarketCatalog : IDisposable
                 sha256 TEXT,
                 checked INTEGER NOT NULL,
                 head TEXT,
-                sha_bytes INTEGER);
+                sha_bytes INTEGER,
+                missing INTEGER,
+                holes_known INTEGER);
             CREATE INDEX IF NOT EXISTS files_day ON files(instrument, day);
             CREATE TABLE IF NOT EXISTS gaps(
                 path TEXT NOT NULL,
@@ -278,7 +286,50 @@ public sealed class MarketCatalog : IDisposable
             CREATE INDEX IF NOT EXISTS specs_instrument ON specs(instrument, version);
             CREATE TABLE IF NOT EXISTS usage(category TEXT PRIMARY KEY, files INTEGER NOT NULL, bytes INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-            """, transaction);
+            """ + Version3Tables, transaction);
+        Execute(connection, $"PRAGMA user_version={SchemaVersion};", transaction);
+        transaction.Commit();
+    }
+
+    /// <summary>
+    /// Таблицы версии 3 (план 4А.9): дыры в данных файлов, итоги сверки с архивом (проекция <c>completeness.jsonl</c>,
+    /// TD34), удаления (проекция <c>removed.jsonl</c>, TD33).
+    /// </summary>
+    private const string Version3Tables = """
+
+        CREATE TABLE IF NOT EXISTS holes(
+            path TEXT NOT NULL,
+            from_us INTEGER NOT NULL,
+            to_us INTEGER NOT NULL,
+            PRIMARY KEY(path, from_us)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS completeness(
+            instrument TEXT NOT NULL,
+            day TEXT NOT NULL,
+            variant TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            json TEXT NOT NULL,
+            PRIMARY KEY(instrument, day, variant)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS removed(
+            path TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            instrument TEXT NOT NULL,
+            day TEXT,
+            category TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            PRIMARY KEY(path, at)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS removed_day ON removed(instrument, day);
+        """;
+
+    /// <summary>
+    /// Переход с версии 2: столбцы «пропал» и «дыры посчитаны» у файлов и новые таблицы. Строки файлов и образцы SHA-256
+    /// остаются; дыры, итоги сверки и удаления заполняются при ближайшей проверке (дыры старых файлов — по заголовкам
+    /// блоков, без распаковки).
+    /// </summary>
+    private static void MigrateFrom2(SqliteConnection connection)
+    {
+        using var transaction = connection.BeginTransaction();
+        Execute(connection, "ALTER TABLE files ADD COLUMN missing INTEGER; ALTER TABLE files ADD COLUMN holes_known INTEGER;" + Version3Tables, transaction);
         Execute(connection, $"PRAGMA user_version={SchemaVersion};", transaction);
         transaction.Commit();
     }
@@ -330,6 +381,7 @@ public sealed class MarketCatalog : IDisposable
 
     private void Reopen(string reason)
     {
+        CloseReader(); // открытый файл каталога не даст его отложить
         _connection.Dispose();
         Recovered = SetAside(_path, reason);
         _connection = Connect(_path);
@@ -340,11 +392,13 @@ public sealed class MarketCatalog : IDisposable
         var started = Stopwatch.GetTimestamp();
         var now = _time.GetUtcNow().UtcDateTime;
         var today = DateOnly.FromDateTime(now);
-        var known = LoadFiles();
+        var known = LoadFiles(_connection);
+        var holesKnown = LoadHolesKnown();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var usage = new Dictionary<string, (long Files, long Bytes)>(StringComparer.Ordinal);
         var problems = new List<string>();
         var specFiles = new List<(string Relative, FileInfo Info)>();
+        var logFiles = new List<(InstrumentId Instrument, string Name, string Relative, FileInfo Info)>();
         var loose = new List<CatalogLoose>();
         int scanned = 0, hashed = 0, files = 0;
 
@@ -355,6 +409,7 @@ public sealed class MarketCatalog : IDisposable
             if (Classify(relative) is not { } place)
             {
                 if (IsSpecHistory(relative)) specFiles.Add((relative, info));
+                if (InstrumentLog(relative) is { } log) logFiles.Add((log.Instrument, log.Name, relative, info));
                 var category = OtherCategory(relative);
                 var (count, bytes) = usage.GetValueOrDefault(category);
                 usage[category] = (count + 1, bytes + info.Length);
@@ -371,7 +426,7 @@ public sealed class MarketCatalog : IDisposable
             CatalogFile? entry;
             try
             {
-                entry = Check(info, relative, place, old, full, now, today, progress, ref scanned, ref hashed, cancel);
+                entry = Check(info, relative, place, old, holesKnown.Contains(relative), full, now, today, progress, ref scanned, ref hashed, cancel);
             }
             catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
             {
@@ -393,10 +448,24 @@ public sealed class MarketCatalog : IDisposable
         }
 
         LoadSpecs(specFiles, full, problems, cancel);
+        LoadInstrumentLogs(logFiles, full, problems, cancel);
 
+        // Пропавшие файлы: удалённые по бюджету или сроку (есть в removed.jsonl) и файлы незакрытых дней каталог забывает;
+        // файл закрытого дня без отметки удаления остаётся «пропал» с образцом SHA-256 (TD31) — это проблема, пока он не
+        // вернётся (тогда сверяется с образцом) или не появится отметка удаления.
         var removed = 0;
-        foreach (var path in known.Keys.Where(p => !seen.Contains(p)).ToList())
+        var removedAt = RemovedAt();
+        foreach (var (path, old) in known.Where(p => !seen.Contains(p.Key)).ToList())
         {
+            // Отметка удаления позже последней проверки файла: удалён после того, как каталог его видел.
+            var deliberate = removedAt.TryGetValue(path, out var at) && at >= old.CheckedUtc;
+            if (old.Closed && !deliberate)
+            {
+                if (old.MissingSinceUtc is null) Execute(_connection, "UPDATE files SET missing = $m WHERE path = $p;", null, ("$m", now.Ticks), ("$p", path));
+                problems.Add($"{path}: пропал с диска без отметки удаления (образец SHA-256 сохранён)");
+                continue;
+            }
+
             Forget(path);
             removed++;
         }
@@ -438,6 +507,7 @@ public sealed class MarketCatalog : IDisposable
         string relative,
         Place place,
         CatalogFile? old,
+        bool holesKnown,
         bool full,
         DateTime now,
         DateOnly today,
@@ -450,16 +520,40 @@ public sealed class MarketCatalog : IDisposable
         info.Refresh();
         var bytes = info.Length;
         var modified = info.LastWriteTimeUtc;
-        var changed = old is null || old.Bytes != bytes || old.ModifiedUtc != modified;
+        // Вернувшийся пропавший файл проверяется всегда, даже если размер и время прежние (восстановлен из копии).
+        var changed = old is null || old.MissingSinceUtc is not null || old.Bytes != bytes || old.ModifiedUtc != modified;
         var closed = place.Day < today && now - modified >= CloseAfter;
         var baseline = old?.Sha256;
-        if (!changed && !full && !(closed && baseline is null) && old!.Closed == closed) return null;
+        var tolerance = DataHoles.ToleranceFor(place.Kind);
+        if (!changed && !full && !(closed && baseline is null) && old!.Closed == closed && (tolerance is null || holesKnown)) return null;
 
         progress?.Report($"проверяю {relative}…");
         var head = changed || full ? Head(info.FullName) : old!.Head;
         var resume = !full && old is not null && old.Bytes <= bytes && old.Head is not null && old.Head == head ? old : null;
-        var (blocks, records, valid, length, first, last, problem) = Scan(info.FullName, place, resume, cancel);
+
+        // Дыры в данных: при продолжении — от прошлых краёв и дыр, иначе с нуля по каждому блоку проверки. Номер блока 0 при
+        // продолжении значит, что файл проверяется заново целиком. Дыры файла, проверенного до версии 3, — по заголовкам.
+        DataHoles? holes = null;
+        var walkHoles = false;
+        if (tolerance is { } tol)
+        {
+            if (resume is null) holes = new DataHoles(tol);
+            else if (holesKnown) holes = new DataHoles(tol, old!.FirstTimeUs, old.LastTimeUs, LoadHoles(relative));
+            else walkHoles = true;
+        }
+
+        Action<int, long, long>? onBlock = holes is null ? null : (index, from, to) =>
+        {
+            if (index == 0) holes.Reset();
+            holes.Add(from, to);
+        };
+        var (blocks, records, valid, length, first, last, problem) = Scan(info.FullName, place, resume, onBlock, cancel);
         scanned++;
+        if (walkHoles)
+        {
+            holes = new DataHoles(tolerance!.Value);
+            SegmentReader.WalkBlocks(info.FullName, valid, (_, from, to) => holes.Add(from, to), cancel);
+        }
         if (problem is not null && SegmentReader.IsUnfinished(problem))
         {
             // Последний блок ещё в пути на диск — у файла, в который пишут, это не ошибка.
@@ -512,11 +606,11 @@ public sealed class MarketCatalog : IDisposable
         var entry = new CatalogFile(
             relative, place.Kind, place.Instrument, place.Day, variant, source,
             bytes, modified, blocks, records, valid, first, last, problem, closed, sha, now, head, shaBytes);
-        Save(entry, gaps);
+        Save(entry, gaps, holes?.Holes ?? (tolerance is null ? [] : null));
         return entry;
     }
 
-    private static (int Blocks, long Records, long Valid, long Length, long? First, long? Last, string? Problem) Scan(string path, Place place, CatalogFile? resume, CancellationToken cancel)
+    private static (int Blocks, long Records, long Valid, long Length, long? First, long? Last, string? Problem) Scan(string path, Place place, CatalogFile? resume, Action<int, long, long>? onBlock, CancellationToken cancel)
     {
         if (place.Kind == CatalogKind.Journal)
         {
@@ -530,7 +624,7 @@ public sealed class MarketCatalog : IDisposable
         {
             var header = new SegmentHeader(ToSegmentKind(place.Kind), place.Instrument, place.Day, place.Variant);
             var previous = resume is null ? null : new SegmentScan(path, header, resume.Blocks, resume.Records, resume.ValidLength, resume.Bytes, resume.FirstTimeUs, resume.LastTimeUs, null);
-            var scan = SegmentReader.Scan(path, previous, cancel);
+            var scan = SegmentReader.Scan(path, previous, onBlock, cancel);
             var problem = scan.Problem;
             if (scan.ValidLength > 0 && scan.Header != header) problem = $"заголовок ({scan.Header.Kind}, {scan.Header.Instrument}, {scan.Header.Day:yyyy-MM-dd}, «{scan.Header.Variant}») не совпадает с местом файла";
             return (scan.Blocks, scan.Records, scan.ValidLength, scan.FileLength, scan.FirstTimeUs, scan.LastTimeUs, problem);
@@ -617,16 +711,18 @@ public sealed class MarketCatalog : IDisposable
         return ([.. gaps.Values], problem);
     }
 
-    private void Save(CatalogFile entry, List<CatalogGap>? gaps)
+    /// <param name="holes">Дыры файла (все, заменяют прежние); <see langword="null"/> — не считались, прежних нет.</param>
+    private void Save(CatalogFile entry, List<CatalogGap>? gaps, IReadOnlyList<DataHole>? holes)
     {
         using var transaction = _connection.BeginTransaction();
         Execute(_connection, """
-            INSERT INTO files(path, kind, instrument, day, variant, source, bytes, modified, blocks, records, valid_length, first_us, last_us, problem, closed, sha256, checked, head, sha_bytes)
-            VALUES($path, $kind, $instrument, $day, $variant, $source, $bytes, $modified, $blocks, $records, $valid, $first, $last, $problem, $closed, $sha, $checked, $head, $sha_bytes)
+            INSERT INTO files(path, kind, instrument, day, variant, source, bytes, modified, blocks, records, valid_length, first_us, last_us, problem, closed, sha256, checked, head, sha_bytes, missing, holes_known)
+            VALUES($path, $kind, $instrument, $day, $variant, $source, $bytes, $modified, $blocks, $records, $valid, $first, $last, $problem, $closed, $sha, $checked, $head, $sha_bytes, NULL, $holes_known)
             ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, instrument = excluded.instrument, day = excluded.day, variant = excluded.variant,
                 source = excluded.source, bytes = excluded.bytes, modified = excluded.modified, blocks = excluded.blocks, records = excluded.records,
                 valid_length = excluded.valid_length, first_us = excluded.first_us, last_us = excluded.last_us, problem = excluded.problem,
-                closed = excluded.closed, sha256 = excluded.sha256, checked = excluded.checked, head = excluded.head, sha_bytes = excluded.sha_bytes;
+                closed = excluded.closed, sha256 = excluded.sha256, checked = excluded.checked, head = excluded.head, sha_bytes = excluded.sha_bytes,
+                missing = NULL, holes_known = excluded.holes_known;
             """,
             transaction,
             ("$path", entry.Path),
@@ -647,7 +743,14 @@ public sealed class MarketCatalog : IDisposable
             ("$sha", entry.Sha256),
             ("$checked", entry.CheckedUtc.Ticks),
             ("$head", entry.Head),
-            ("$sha_bytes", entry.ShaBytes));
+            ("$sha_bytes", entry.ShaBytes),
+            ("$holes_known", holes is null ? 0 : 1));
+        Execute(_connection, "DELETE FROM holes WHERE path = $p;", transaction, ("$p", entry.Path));
+        foreach (var hole in holes ?? [])
+        {
+            Execute(_connection, "INSERT INTO holes(path, from_us, to_us) VALUES($p, $f, $t);", transaction, ("$p", entry.Path), ("$f", hole.FromUs), ("$t", hole.ToUs));
+        }
+
         if (gaps is not null)
         {
             Execute(_connection, "DELETE FROM gaps WHERE path = $p;", transaction, ("$p", entry.Path));
@@ -675,14 +778,99 @@ public sealed class MarketCatalog : IDisposable
 
     // ---------- Запросы ----------
 
-    /// <summary>Файлы каталога (все или инструмента за дни), по пути.</summary>
-    public IReadOnlyList<CatalogFile> Files(InstrumentId? instrument = null, DateOnly? from = null, DateOnly? to = null)
+    /// <summary>
+    /// Файлы каталога, которые есть на диске (все или инструмента за дни), по пути. <paramref name="withMissing"/> —
+    /// вместе с пропавшими файлами закрытых дней (<see cref="CatalogFile.MissingSinceUtc"/>).
+    /// </summary>
+    public IReadOnlyList<CatalogFile> Files(InstrumentId? instrument = null, DateOnly? from = null, DateOnly? to = null, bool withMissing = false)
     {
-        lock (_gate)
+        lock (_readGate)
         {
-            return [.. LoadFiles().Values
-                .Where(f => (instrument is null || f.Instrument == instrument) && (from is null || f.Day >= from) && (to is null || f.Day <= to))
+            var connection = Reader();
+            return [.. LoadFiles(connection).Values
+                .Where(f => (withMissing || f.MissingSinceUtc is null) && (instrument is null || f.Instrument == instrument) && (from is null || f.Day >= from) && (to is null || f.Day <= to))
                 .OrderBy(f => f.Path, StringComparer.Ordinal)];
+        }
+    }
+
+    /// <summary>Дыры в данных файлов инструмента за дни (сделки и стакан): путь файла → дыры по времени.</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<DataHole>> Holes(InstrumentId instrument, DateOnly from, DateOnly to)
+    {
+        lock (_readGate)
+        {
+            var connection = Reader();
+            using var command = Command(connection, """
+                SELECT h.path, h.from_us, h.to_us FROM holes h JOIN files f ON f.path = h.path
+                WHERE f.instrument = $i AND f.day >= $from AND f.day <= $to ORDER BY h.path, h.from_us;
+                """, null, ("$i", instrument.ToString()), ("$from", Day(from)), ("$to", Day(to)));
+            using var reader = command.ExecuteReader();
+            var result = new Dictionary<string, IReadOnlyList<DataHole>>(StringComparer.Ordinal);
+            while (reader.Read())
+            {
+                var path = reader.GetString(0);
+                if (!result.TryGetValue(path, out var list)) result[path] = list = new List<DataHole>();
+                ((List<DataHole>)list).Add(new DataHole(reader.GetInt64(1), reader.GetInt64(2)));
+            }
+
+            return result;
+        }
+    }
+
+    /// <summary>Последние итоги сверки с архивом за дни (проекция <c>completeness.jsonl</c>).</summary>
+    public IReadOnlyList<CompletenessMark> Completeness(InstrumentId instrument, DateOnly from, DateOnly to)
+    {
+        lock (_readGate)
+        {
+            var connection = Reader();
+            using var command = Command(connection, "SELECT json FROM completeness WHERE instrument = $i AND day >= $from AND day <= $to ORDER BY day, variant;", null,
+                ("$i", instrument.ToString()), ("$from", Day(from)), ("$to", Day(to)));
+            using var reader = command.ExecuteReader();
+            var result = new List<CompletenessMark>();
+            while (reader.Read())
+            {
+                if (CompletenessLog.TryParse(reader.GetString(0), out var mark)) result.Add(mark);
+            }
+
+            return result;
+        }
+    }
+
+    /// <summary>Удаления по бюджету и сроку за дни (проекция <c>removed.jsonl</c>), по времени.</summary>
+    public IReadOnlyList<RemovedFile> Removed(InstrumentId instrument, DateOnly from, DateOnly to)
+    {
+        lock (_readGate)
+        {
+            var connection = Reader();
+            using var command = Command(connection, "SELECT path, at, day, category, bytes, reason FROM removed WHERE instrument = $i AND day >= $from AND day <= $to ORDER BY at, path;", null,
+                ("$i", instrument.ToString()), ("$from", Day(from)), ("$to", Day(to)));
+            using var reader = command.ExecuteReader();
+            var result = new List<RemovedFile>();
+            while (reader.Read())
+            {
+                result.Add(new RemovedFile(new DateTime(reader.GetInt64(1), DateTimeKind.Utc), reader.GetString(0), reader.GetString(3),
+                    reader.IsDBNull(2) ? null : ParseDay(reader.GetString(2)), reader.GetInt64(4), null, reader.GetString(5)));
+            }
+
+            return result;
+        }
+    }
+
+    /// <summary>Последние удаления по всем инструментам (для окна «Данные»), новые первыми.</summary>
+    public IReadOnlyList<RemovedFile> RecentRemovals(int count)
+    {
+        lock (_readGate)
+        {
+            var connection = Reader();
+            using var command = Command(connection, "SELECT path, at, day, category, bytes, reason FROM removed ORDER BY at DESC, path LIMIT $n;", null, ("$n", count));
+            using var reader = command.ExecuteReader();
+            var result = new List<RemovedFile>();
+            while (reader.Read())
+            {
+                result.Add(new RemovedFile(new DateTime(reader.GetInt64(1), DateTimeKind.Utc), reader.GetString(0), reader.GetString(3),
+                    reader.IsDBNull(2) ? null : ParseDay(reader.GetString(2)), reader.GetInt64(4), null, reader.GetString(5)));
+            }
+
+            return result;
         }
     }
 
@@ -692,9 +880,10 @@ public sealed class MarketCatalog : IDisposable
     /// </summary>
     public IReadOnlyList<CatalogGap> Gaps(InstrumentId instrument, DateOnly from, DateOnly to)
     {
-        lock (_gate)
+        lock (_readGate)
         {
-            using var command = Command(_connection, """
+            var connection = Reader();
+            using var command = Command(connection, """
                 SELECT day, stream, state, from_us, to_us, reason, recovered FROM gaps
                 WHERE instrument = $i AND day >= $from AND day <= $to
                 ORDER BY stream, state, from_us, to_us IS NULL, to_us DESC, day;
@@ -725,14 +914,131 @@ public sealed class MarketCatalog : IDisposable
     /// <summary>Все известные версии спецификации инструмента (из <see cref="SpecHistory"/>), по возрастанию версии.</summary>
     public IReadOnlyList<InstrumentSpec> Specs(InstrumentId instrument)
     {
-        lock (_gate)
+        lock (_readGate)
         {
-            using var command = Command(_connection, "SELECT json FROM specs WHERE instrument = $i ORDER BY version, valid_from_us, path, line;", null, ("$i", instrument.ToString()));
+            var connection = Reader();
+            using var command = Command(connection, "SELECT json FROM specs WHERE instrument = $i ORDER BY version, valid_from_us, path, line;", null, ("$i", instrument.ToString()));
             using var reader = command.ExecuteReader();
             var specs = new List<InstrumentSpec>();
             while (reader.Read()) specs.Add(CanonicalJson.DeserializeInstrument(reader.GetString(0)));
             return specs;
         }
+    }
+
+    /// <summary><c>{биржа}/{рынок}/{символ}/completeness.jsonl</c> или <c>removed.jsonl</c>.</summary>
+    private static (InstrumentId Instrument, string Name)? InstrumentLog(string relative)
+    {
+        var parts = relative.Split('/');
+        if (parts.Length != 4 || parts[0].StartsWith('.') || parts[3] is not (CompletenessLog.FileName or RemovalHistory.FileName)) return null;
+        return InstrumentId.TryParse($"{parts[0]}:{parts[1]}:{parts[2]}", out var id) ? (id, parts[3]) : null;
+    }
+
+    /// <summary>
+    /// Таблицы <c>completeness</c> (последняя отметка дня, TD34) и <c>removed</c> (TD33) — проекции файлов инструментов
+    /// <see cref="CompletenessLog"/> и <see cref="RemovalHistory"/>: файл перечитывается целиком, когда изменился (или при
+    /// полной проверке); строки пропавшего файла уходят.
+    /// </summary>
+    private void LoadInstrumentLogs(List<(InstrumentId Instrument, string Name, string Relative, FileInfo Info)> logFiles, bool full, List<string> problems, CancellationToken cancel)
+    {
+        const string Prefix = "log:";
+        var present = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (id, name, relative, info) in logFiles)
+        {
+            cancel.ThrowIfCancellationRequested();
+            var key = Prefix + relative;
+            string stamp;
+            int bad;
+            IReadOnlyList<CompletenessMark>? marks = null;
+            IReadOnlyList<RemovedFile>? removed = null;
+            try
+            {
+                info.Refresh();
+                stamp = $"{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+                present.Add(relative);
+                if (!full && Scalar(_connection, "SELECT value FROM meta WHERE key = $k;", null, ("$k", key)) is string known && known.StartsWith(stamp + "|", StringComparison.Ordinal))
+                {
+                    if (int.TryParse(known[(stamp.Length + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var knownBad) && knownBad > 0) problems.Add($"{relative}: строк не разобрано {knownBad}");
+                    continue;
+                }
+
+                if (name == CompletenessLog.FileName) (marks, bad) = CompletenessLog.Read(_dataRoot, id);
+                else (removed, bad) = RemovalHistory.Read(_dataRoot, id);
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                present.Remove(relative);
+                continue;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                present.Add(relative); // прежние строки каталога остаются
+                problems.Add($"{relative}: не прочитан ({e.Message})");
+                continue;
+            }
+
+            if (bad > 0) problems.Add($"{relative}: строк не разобрано {bad}");
+            using var transaction = _connection.BeginTransaction();
+            ReplaceLog(id, name, marks, removed, transaction);
+            Execute(_connection, "INSERT INTO meta(key, value) VALUES($k, $v) ON CONFLICT(key) DO UPDATE SET value = excluded.value;", transaction, ("$k", key), ("$v", $"{stamp}|{bad.ToString(CultureInfo.InvariantCulture)}"));
+            transaction.Commit();
+        }
+
+        var gone = new List<string>();
+        using (var command = Command(_connection, "SELECT key FROM meta WHERE key LIKE 'log:%';", null))
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                var relative = reader.GetString(0)[Prefix.Length..];
+                if (!present.Contains(relative)) gone.Add(relative);
+            }
+        }
+
+        foreach (var relative in gone)
+        {
+            using var transaction = _connection.BeginTransaction();
+            if (InstrumentLog(relative) is { } log) ReplaceLog(log.Instrument, log.Name, [], [], transaction);
+            Execute(_connection, "DELETE FROM meta WHERE key = $k;", transaction, ("$k", Prefix + relative));
+            transaction.Commit();
+        }
+    }
+
+    private void ReplaceLog(InstrumentId id, string name, IReadOnlyList<CompletenessMark>? marks, IReadOnlyList<RemovedFile>? removed, SqliteTransaction transaction)
+    {
+        var instrument = id.ToString();
+        if (name == CompletenessLog.FileName)
+        {
+            Execute(_connection, "DELETE FROM completeness WHERE instrument = $i;", transaction, ("$i", instrument));
+            var latest = new Dictionary<(DateOnly, string), CompletenessMark>();
+            foreach (var mark in marks ?? []) latest[(mark.Day, mark.Variant)] = mark; // последняя строка дня главная
+            foreach (var mark in latest.Values)
+            {
+                Execute(_connection, "INSERT INTO completeness(instrument, day, variant, at, json) VALUES($i, $d, $v, $at, $json);", transaction,
+                    ("$i", instrument), ("$d", Day(mark.Day)), ("$v", mark.Variant), ("$at", mark.AtUtc.Ticks), ("$json", CompletenessLog.Serialize(mark)));
+            }
+        }
+        else
+        {
+            Execute(_connection, "DELETE FROM removed WHERE instrument = $i;", transaction, ("$i", instrument));
+            foreach (var file in removed ?? [])
+            {
+                Execute(_connection, """
+                    INSERT INTO removed(path, at, instrument, day, category, bytes, reason) VALUES($p, $at, $i, $d, $c, $b, $r)
+                    ON CONFLICT(path, at) DO UPDATE SET instrument = excluded.instrument, day = excluded.day, category = excluded.category, bytes = excluded.bytes, reason = excluded.reason;
+                    """, transaction,
+                    ("$p", file.Path), ("$at", file.AtUtc.Ticks), ("$i", instrument), ("$d", file.Day is { } d ? Day(d) : null), ("$c", file.Category), ("$b", file.Bytes), ("$r", file.Reason));
+            }
+        }
+    }
+
+    /// <summary>Последняя отметка удаления каждого пути.</summary>
+    private Dictionary<string, DateTime> RemovedAt()
+    {
+        using var command = Command(_connection, "SELECT path, MAX(at) FROM removed GROUP BY path;", null);
+        using var reader = command.ExecuteReader();
+        var result = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        while (reader.Read()) result[reader.GetString(0)] = new DateTime(reader.GetInt64(1), DateTimeKind.Utc);
+        return result;
     }
 
     private static bool IsSpecHistory(string relative)
@@ -827,10 +1133,28 @@ public sealed class MarketCatalog : IDisposable
         }
     }
 
-    private Dictionary<string, CatalogFile> LoadFiles()
+    private HashSet<string> LoadHolesKnown()
     {
-        using var command = Command(_connection, """
-            SELECT path, kind, instrument, day, variant, source, bytes, modified, blocks, records, valid_length, first_us, last_us, problem, closed, sha256, checked, head, sha_bytes FROM files;
+        using var command = Command(_connection, "SELECT path FROM files WHERE holes_known = 1;", null);
+        using var reader = command.ExecuteReader();
+        var known = new HashSet<string>(StringComparer.Ordinal);
+        while (reader.Read()) known.Add(reader.GetString(0));
+        return known;
+    }
+
+    private List<DataHole> LoadHoles(string path)
+    {
+        using var command = Command(_connection, "SELECT from_us, to_us FROM holes WHERE path = $p ORDER BY from_us;", null, ("$p", path));
+        using var reader = command.ExecuteReader();
+        var holes = new List<DataHole>();
+        while (reader.Read()) holes.Add(new DataHole(reader.GetInt64(0), reader.GetInt64(1)));
+        return holes;
+    }
+
+    private static Dictionary<string, CatalogFile> LoadFiles(SqliteConnection connection)
+    {
+        using var command = Command(connection, """
+            SELECT path, kind, instrument, day, variant, source, bytes, modified, blocks, records, valid_length, first_us, last_us, problem, closed, sha256, checked, head, sha_bytes, missing FROM files;
             """, null);
         using var reader = command.ExecuteReader();
         var files = new Dictionary<string, CatalogFile>(StringComparer.Ordinal);
@@ -856,7 +1180,8 @@ public sealed class MarketCatalog : IDisposable
                 reader.IsDBNull(15) ? null : reader.GetString(15),
                 new DateTime(reader.GetInt64(16), DateTimeKind.Utc),
                 reader.IsDBNull(17) ? null : reader.GetString(17),
-                reader.IsDBNull(18) ? null : reader.GetInt64(18));
+                reader.IsDBNull(18) ? null : reader.GetInt64(18),
+                reader.IsDBNull(19) ? null : new DateTime(reader.GetInt64(19), DateTimeKind.Utc));
             files[file.Path] = file;
         }
 
@@ -866,7 +1191,7 @@ public sealed class MarketCatalog : IDisposable
     private CatalogSummary ComputeSummary()
     {
         var usage = new List<CatalogUsage>();
-        using (var command = Command(_connection, "SELECT kind, COUNT(*), COALESCE(SUM(bytes), 0) FROM files GROUP BY kind ORDER BY kind;", null))
+        using (var command = Command(_connection, "SELECT kind, COUNT(*), COALESCE(SUM(bytes), 0) FROM files WHERE missing IS NULL GROUP BY kind ORDER BY kind;", null))
         using (var reader = command.ExecuteReader())
         {
             while (reader.Read()) usage.Add(new CatalogUsage(CatalogCategory.Of((CatalogKind)reader.GetInt32(0)), reader.GetInt64(1), reader.GetInt64(2)));
@@ -878,12 +1203,13 @@ public sealed class MarketCatalog : IDisposable
             while (reader.Read()) usage.Add(new CatalogUsage(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2)));
         }
 
-        var files = Convert.ToInt32(Scalar(_connection, "SELECT COUNT(*) FROM files;"), CultureInfo.InvariantCulture);
-        var days = Convert.ToInt32(Scalar(_connection, "SELECT COUNT(*) FROM (SELECT DISTINCT instrument, day FROM files WHERE kind <> 4);"), CultureInfo.InvariantCulture);
-        var first = Scalar(_connection, "SELECT MIN(day) FROM files WHERE kind <> 4;") as string;
-        var last = Scalar(_connection, "SELECT MAX(day) FROM files WHERE kind <> 4;") as string;
-        var problems = Convert.ToInt32(Scalar(_connection, "SELECT COUNT(*) FROM files WHERE problem IS NOT NULL;"), CultureInfo.InvariantCulture)
-                       + Convert.ToInt32(Scalar(_connection, "SELECT COUNT(*) FROM meta WHERE key LIKE 'specs:%' AND value NOT LIKE '%|0';"), CultureInfo.InvariantCulture);
+        var files = Convert.ToInt32(Scalar(_connection, "SELECT COUNT(*) FROM files WHERE missing IS NULL;"), CultureInfo.InvariantCulture);
+        var days = Convert.ToInt32(Scalar(_connection, "SELECT COUNT(*) FROM (SELECT DISTINCT instrument, day FROM files WHERE kind <> 4 AND missing IS NULL);"), CultureInfo.InvariantCulture);
+        var first = Scalar(_connection, "SELECT MIN(day) FROM files WHERE kind <> 4 AND missing IS NULL;") as string;
+        var last = Scalar(_connection, "SELECT MAX(day) FROM files WHERE kind <> 4 AND missing IS NULL;") as string;
+        // Проблемы: файл с проблемой или пропавший, нечитаемые строки истории спецификаций, итогов сверки и удалений.
+        var problems = Convert.ToInt32(Scalar(_connection, "SELECT COUNT(*) FROM files WHERE problem IS NOT NULL OR missing IS NOT NULL;"), CultureInfo.InvariantCulture)
+                       + Convert.ToInt32(Scalar(_connection, "SELECT COUNT(*) FROM meta WHERE (key LIKE 'specs:%' OR key LIKE 'log:%') AND value NOT LIKE '%|0';"), CultureInfo.InvariantCulture);
         var gaps = Convert.ToInt32(Scalar(_connection, $"SELECT COUNT(*) FROM (SELECT DISTINCT instrument, stream, from_us FROM gaps WHERE state = {(int)StreamState.Gap});"), CultureInfo.InvariantCulture);
         return new CatalogSummary(
             usage.Sum(u => u.Bytes),
@@ -969,7 +1295,7 @@ public sealed class MarketCatalog : IDisposable
             "fixtures" => CatalogCategory.Fixtures,
             "tmp" => CatalogCategory.Temp,
             ".rebuild" => CatalogCategory.Rebuild,
-            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName || name == RemovalHistory.FileName || name == CompletenessLog.FileName) => CatalogCategory.Instruments,
+            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName || name == RemovalHistory.FileName || name == CompletenessLog.FileName || name == MarketStore.SessionFileName) => CatalogCategory.Instruments,
             _ when parts.Length == 4 && name == "rebuild.json" => CatalogCategory.Rebuild,
             _ => CatalogCategory.Other,
         };
@@ -1004,7 +1330,7 @@ public sealed class MarketCatalog : IDisposable
     }
 
     /// <summary>
-    /// Забыть файл (путь от папки данных, разделитель <c>/</c>): строки <c>files</c> и <c>gaps</c>. Для файла, который
+    /// Забыть файл (путь от папки данных, разделитель <c>/</c>): строки <c>files</c>, <c>gaps</c> и <c>holes</c>. Для файла, который
     /// программа сама заменила новым под тем же именем (испорченное дозаполнение из архива отложено как <c>.bad</c> и
     /// собрано заново): иначе каталог сравнивал бы новый файл с образцом SHA-256 старого и видел подмену. Вызывать под
     /// тем же замком, что и проверку каталога.
@@ -1012,14 +1338,61 @@ public sealed class MarketCatalog : IDisposable
     public void Forget(string relativePath)
     {
         ArgumentNullException.ThrowIfNull(relativePath);
-        using var transaction = _connection.BeginTransaction();
-        Execute(_connection, "DELETE FROM files WHERE path = $p;", transaction, ("$p", relativePath));
-        Execute(_connection, "DELETE FROM gaps WHERE path = $p;", transaction, ("$p", relativePath));
-        transaction.Commit();
+        lock (_gate)
+        {
+            using var transaction = _connection.BeginTransaction();
+            Execute(_connection, "DELETE FROM files WHERE path = $p;", transaction, ("$p", relativePath));
+            Execute(_connection, "DELETE FROM gaps WHERE path = $p;", transaction, ("$p", relativePath));
+            Execute(_connection, "DELETE FROM holes WHERE path = $p;", transaction, ("$p", relativePath));
+            transaction.Commit();
+        }
+    }
+
+    /// <summary>
+    /// Второе соединение — только для запросов окна: проверка каталога (иногда часами — полная) держит основное, а WAL
+    /// даёт читать последнее записанное параллельно с ней. Сбой чтения закрывает соединение; следующий запрос откроет заново.
+    /// </summary>
+    private SqliteConnection Reader()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_reader is { } open) return open;
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = _path,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false,
+        }.ToString());
+        try
+        {
+            connection.Open();
+            Execute(connection, "PRAGMA query_only=1;");
+            return _reader = connection;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+    }
+
+    private void CloseReader()
+    {
+        lock (_readGate)
+        {
+            _reader?.Dispose();
+            _reader = null;
+        }
     }
 
     public void Dispose()
     {
+        lock (_readGate)
+        {
+            _disposed = true;
+            _reader?.Dispose();
+            _reader = null;
+        }
+
         lock (_gate) _connection.Dispose();
     }
 }

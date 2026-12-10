@@ -21,6 +21,12 @@ public sealed record MarketStoreOptions
     /// <summary>Файл без новых записей дольше этого закрывается (вчерашний день после полуночи).</summary>
     public TimeSpan CloseIdleAfter { get; init; } = TimeSpan.FromMinutes(2);
 
+    /// <summary>
+    /// Блок сделок или стакана закрывается, если время биржи следующей записи отличается от предыдущей больше этого (в любую
+    /// сторону): внутри блока нет дыры длиннее, и каталог видит дыры в данных по одним заголовкам блоков (план 4А.9).
+    /// </summary>
+    public long SplitBlockOnJumpUs { get; init; } = 2_000_000;
+
     /// <summary>Контрольный снимок книги не реже этого по времени биржи.</summary>
     public long CheckpointEveryUs { get; init; } = 5 * 60 * 1_000_000L;
 
@@ -34,6 +40,12 @@ public sealed record MarketStoreOptions
 
     public int ZstdLevel { get; init; } = 3;
 }
+
+/// <summary>
+/// Простой записи перед этим запуском (TD27, план 4А.9): последние данные инструмента (<paramref name="LastUs"/>, время
+/// биржи) и оборвался ли прошлый запуск (<paramref name="Crashed"/>: сбой, отключение питания — книга не была «очищена»).
+/// </summary>
+public sealed record LiveSessionStart(long LastUs, bool Crashed, int Marks);
 
 /// <summary>Состояние хранилища для «Диагностики».</summary>
 public sealed record MarketStoreStatus(long Records, long Blocks, long BytesWritten, long Lost, int QueueLength, int OpenFiles, string? LastError, string? Recovered);
@@ -63,6 +75,7 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
     private long _lost;
     private string? _lastError;
     private string? _recovered;
+    private string? _sessionFile;
 
     public MarketStore(string dataRoot, InstrumentId instrument, TimeProvider? time = null, MarketStoreOptions? options = null)
     {
@@ -278,6 +291,16 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
 
         var record = item.Record;
         var now = _time.GetTimestamp();
+        if (item.Kind != SegmentKind.Events && appender.Count > 0 && Math.Abs(item.TimeUs - appender.LastAddedUs) > _options.SplitBlockOnJumpUs)
+        {
+            CloseBlock(key, appender);
+            if (!_open.ContainsKey(key))
+            {
+                Interlocked.Increment(ref _lost); // блок не записан (ошибка диска): файл закрыт, и эта запись тоже потеряна
+                return;
+            }
+        }
+
         switch (item.Kind)
         {
             case SegmentKind.Trades:
@@ -389,12 +412,129 @@ public sealed class MarketStore : ICanonicalSink, IBookListenerFactory, IAsyncDi
         lock (_statusLock) _lastError = message;
     }
 
-    /// <summary>Дописывает всё из очереди, закрывает блоки и файлы.</summary>
+    /// <summary>Дописывает всё из очереди, закрывает блоки и файлы; у живой записи — снимает отметку «запись идёт».</summary>
     public async ValueTask DisposeAsync()
     {
         EndBookSessions();
         _queue.Writer.TryComplete();
         await _loop.ConfigureAwait(false);
+        if (_sessionFile is { } session)
+        {
+            try
+            {
+                File.Delete(session);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Отметка осталась: следующий запуск сочтёт этот сбоем и лишний раз «очистит» книгу — это безопасно.
+            }
+        }
+    }
+
+    /// <summary>Отметка «запись идёт» у инструмента: <c>data\{биржа}\{рынок}\{символ}\recording.json</c>.</summary>
+    public const string SessionFileName = "recording.json";
+
+    /// <summary>
+    /// Начало живой записи (TD27, план 4А.9). Время между последними данными инструмента и этим запуском — простой
+    /// записи: каждый поток (<paramref name="streams"/>) получает отметку «запись не работала» с последних данных, без
+    /// конца (её закроет подключение потока). Если прошлый запуск оборвался (осталась отметка «запись идёт»), книги
+    /// последнего дня получают контрольный снимок «очищена» на время своих последних данных — иначе книга после сбоя
+    /// выглядела бы известной. Вызывать до первой записи этого запуска: снимок «очищена» должен лечь в файл раньше нового
+    /// снимка книги. Пишет отметку «запись идёт»; её снимает <see cref="DisposeAsync"/>.
+    /// </summary>
+    public LiveSessionStart? BeginLiveSession(IReadOnlyCollection<StreamKey> streams, long nowUs)
+    {
+        ArgumentNullException.ThrowIfNull(streams);
+        var directory = SegmentFormat.InstrumentDirectory(_dataRoot, _instrument);
+        var marker = Path.Combine(directory, SessionFileName);
+        var crashed = File.Exists(marker);
+        LiveSessionStart? result = null;
+        if (LastData(directory) is { } last && last.LastUs < nowUs)
+        {
+            if (crashed)
+            {
+                foreach (var (variant, bookLast) in last.Books)
+                {
+                    var meta = new EventMeta(bookLast, null, bookLast, 0, EventSource.Derived);
+                    Enqueue(new StoreItem(SegmentKind.Book, variant, last.Day, bookLast, new BookCheckpoint(meta, 0, BookCheckpointReason.Cleared, [], [])));
+                }
+            }
+
+            var reason = crashed
+                ? "запись не работала: прошлый запуск записи оборвался (сбой, отключение питания или перезагрузка)"
+                : "запись не работала: запись была остановлена";
+            foreach (var stream in streams.Where(s => s.Instrument == _instrument))
+            {
+                Publish(new QualityEvent
+                {
+                    Instrument = _instrument,
+                    Meta = new EventMeta(last.LastUs, null, last.LastUs, 0, EventSource.Derived),
+                    Stream = stream,
+                    State = StreamState.Disconnected,
+                    FromUs = last.LastUs,
+                    Reason = reason,
+                    Recovered = false,
+                });
+            }
+
+            result = new LiveSessionStart(last.LastUs, crashed, streams.Count(s => s.Instrument == _instrument));
+        }
+
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(marker, $"{{\"pid\":{Environment.ProcessId},\"startedUs\":{nowUs}}}\n");
+        _sessionFile = marker;
+        return result;
+    }
+
+    /// <summary>
+    /// Последние данные инструмента: самый поздний день с файлами записи (без дозаполнения из архива), наибольшее время
+    /// биржи по заголовкам блоков всех его файлов и отдельно у каждого файла стакана.
+    /// </summary>
+    private static (DateOnly Day, long LastUs, List<(string Variant, long LastUs)> Books)? LastData(string directory)
+    {
+        if (!Directory.Exists(directory)) return null;
+        var days = new List<(DateOnly Day, string Path)>();
+        foreach (var year in Directory.EnumerateDirectories(directory))
+        {
+            foreach (var month in Directory.EnumerateDirectories(year))
+            {
+                foreach (var day in Directory.EnumerateDirectories(month))
+                {
+                    var text = $"{Path.GetFileName(year)}-{Path.GetFileName(month)}-{Path.GetFileName(day)}";
+                    if (DateOnly.TryParseExact(text, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var date)) days.Add((date, day));
+                }
+            }
+        }
+
+        foreach (var (date, path) in days.OrderByDescending(d => d.Day))
+        {
+            long? last = null;
+            var books = new List<(string, long)>();
+            foreach (var file in Directory.EnumerateFiles(path))
+            {
+                var name = Path.GetFileName(file);
+                var isBook = name.StartsWith("book-", StringComparison.Ordinal) && name.EndsWith(".qbb", StringComparison.Ordinal);
+                var isTrade = name.StartsWith("trade-", StringComparison.Ordinal) && name.EndsWith(".qbt", StringComparison.Ordinal) && !name.EndsWith(SegmentFormat.ArchiveSuffix + ".qbt", StringComparison.Ordinal);
+                if (!isBook && !isTrade && name != SegmentFormat.EventsFile) continue;
+                long? fileLast = null;
+                try
+                {
+                    SegmentReader.WalkBlocks(file, long.MaxValue, (_, _, to) => fileLast = fileLast is null ? to : Math.Max(fileLast.Value, to));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                if (fileLast is not { } value) continue;
+                last = last is null ? value : Math.Max(last.Value, value);
+                if (isBook) books.Add((name[5..^4], value));
+            }
+
+            if (last is { } found) return (date, found, books);
+        }
+
+        return null;
     }
 
     private readonly record struct StoreItem(SegmentKind Kind, string Variant, DateOnly Day, long TimeUs, object Record);

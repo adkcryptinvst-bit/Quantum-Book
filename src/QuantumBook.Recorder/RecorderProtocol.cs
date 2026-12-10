@@ -105,6 +105,15 @@ public enum RecorderOp
 
     /// <summary>«Проверить хранилище»: полная проверка каталога <c>market.db</c> (CRC всех блоков, SHA-256 закрытых дней).</summary>
     CheckStorage,
+
+    /// <summary>Окно «Данные»: календарь дней <see cref="RecorderRequest.From"/>…<see cref="RecorderRequest.To"/> (план 4А.9).</summary>
+    Calendar,
+
+    /// <summary>Окно «Данные»: день <see cref="RecorderRequest.Day"/> инструмента <see cref="RecorderRequest.Instrument"/> подробно.</summary>
+    Day,
+
+    /// <summary>Окно «Данные»: новый бюджет диска <see cref="RecorderRequest.BudgetGb"/> — сразу, без перезапуска записи (TD32).</summary>
+    SetBudget,
 }
 
 public sealed record RecorderRequest
@@ -117,6 +126,17 @@ public sealed record RecorderRequest
 
     /// <summary>Новая версия программы для «Обновить запись»: только <c>QuantumBook.exe</c> в папке <c>app</c>.</summary>
     public string? Exe { get; init; }
+
+    /// <summary>Первый и последний день календаря, <c>yyyy-MM-dd</c>.</summary>
+    public string? From { get; init; }
+
+    public string? To { get; init; }
+
+    /// <summary>Инструмент дня: <c>binance:linear_perp:BTCUSDT</c>.</summary>
+    public string? Instrument { get; init; }
+
+    /// <summary>Новый бюджет диска, ГБ.</summary>
+    public int? BudgetGb { get; init; }
 }
 
 public sealed record RecorderResponse
@@ -125,6 +145,18 @@ public sealed record RecorderResponse
     public string? Error { get; init; }
     public string? Message { get; init; }
     public RecorderSnapshot? Snapshot { get; init; }
+
+    /// <summary>Календарь окна «Данные» (на запрос <see cref="RecorderOp.Calendar"/>).</summary>
+    public CalendarView? Calendar { get; init; }
+
+    /// <summary>Последние удаления по бюджету и сроку из <c>removed.jsonl</c> (на запрос <see cref="RecorderOp.Calendar"/>, TD33).</summary>
+    public IReadOnlyList<RemovedFile>? Removals { get; init; }
+
+    /// <summary>День подробно (на запрос <see cref="RecorderOp.Day"/>).</summary>
+    public DayView? DayView { get; init; }
+
+    /// <summary>Отчёт полноты инструмента за день (<c>logs\reports\completeness-…md</c>), если есть.</summary>
+    public string? Report { get; init; }
 
     public static RecorderResponse Fail(string error) => new() { Ok = false, Error = error };
 }
@@ -190,7 +222,16 @@ public sealed record BudgetSnapshot(
 /// <summary>Файл в строке бюджета: что, сколько, когда удалён и почему не удалён (<paramref name="Error"/>).</summary>
 public sealed record BudgetLine(string What, long Bytes, DateTime? AtUtc = null, string? Error = null);
 
-public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null, string? Rebuild = null, string? Completeness = null);
+public sealed record VenueSnapshot(string Name, string Instrument, string Symbol, string? Startup, RawJournalStatus Journal, SessionSnapshot? Session, MarketStoreStatus? Store = null, string? Rebuild = null, string? Completeness = null, ArchiveDownloads? Queue = null);
+
+/// <summary>
+/// Очередь загрузок архивов инструмента для окна «Данные» (план 4А.9): что качается сейчас (<paramref name="Running"/>),
+/// какие дни ждут и почему (<paramref name="Waiting"/>: архив не вышел, повтор около…, только по кнопке), почему проход
+/// остановлен (<paramref name="Stopped"/>: ограничение биржи, бюджет диска) и когда кончился последний проход.
+/// </summary>
+public sealed record ArchiveDownloads(string? Running, IReadOnlyList<ArchiveWaitingDay> Waiting, string? Stopped, DateTime? PassUtc);
+
+public sealed record ArchiveWaitingDay(DateOnly Day, string Text);
 
 public sealed record SessionSnapshot(
     string SpecSource,

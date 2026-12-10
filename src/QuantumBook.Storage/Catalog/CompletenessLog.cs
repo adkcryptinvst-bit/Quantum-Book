@@ -159,7 +159,7 @@ public static class CompletenessLog
         else w.WriteString(name, value);
     }
 
-    private static bool TryParse(string line, out CompletenessMark mark)
+    internal static bool TryParse(string line, out CompletenessMark mark)
     {
         mark = null!;
         try
