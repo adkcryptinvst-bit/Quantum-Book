@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using QuantumBook.MarketData.Instruments;
+using QuantumBook.Storage.Segments;
 
 namespace QuantumBook.Storage.Catalog;
 
@@ -14,9 +15,9 @@ public enum BudgetLevel
 }
 
 /// <summary>
-/// Файл папки данных вне таблицы файлов рынка, который можно убрать первым: временный (<c>tmp\</c>, <c>*.tmp</c>,
-/// забытый <c>*.merge</c>) или остаток прерванной пересборки (<c>.rebuild\</c>). <paramref name="Path"/> — от папки
-/// данных, разделитель <c>/</c>.
+/// Временный файл программы вне таблицы файлов рынка (<see cref="DiskBudget.IsOwnedTemp"/>): <c>tmp\</c>, остаток
+/// прерванной пересборки в <c>.rebuild\</c>, <c>*.tmp</c> и забытый <c>*.merge</c> в папках инструментов.
+/// <paramref name="Path"/> — от папки данных, разделитель <c>/</c>.
 /// </summary>
 public sealed record CatalogLoose(string Path, string Category, long Bytes, DateTime ModifiedUtc);
 
@@ -47,20 +48,21 @@ public sealed record BudgetPlan(
     public bool Exceeded => Level == BudgetLevel.Critical && !DiskBudget.AtOrBelow(UsedAfter, BudgetBytes, DiskBudget.TargetPercent);
 }
 
-/// <summary>Итог удаления.</summary>
-public sealed record BudgetRun(IReadOnlyList<BudgetItem> Removed, IReadOnlyList<BudgetKept> Kept)
+/// <summary>Итог удаления; <paramref name="Cancelled"/> — остановлено между днями, удалённое до этого в <paramref name="Removed"/>.</summary>
+public sealed record BudgetRun(IReadOnlyList<BudgetItem> Removed, IReadOnlyList<BudgetKept> Kept, bool Cancelled = false)
 {
     public long Bytes => Removed.Sum(r => r.Bytes);
 }
 
 /// <summary>
 /// Бюджет диска (план 4А.7, утверждён ADK 2026-12-10; DATABASE_DESIGN.md §4.5). С 80 % — предупреждение. С 95 % удаляется
-/// самое старое из разрешённого, пока занятое не станет ≤ 90 %: временные файлы (старше суток) → сырой журнал (кроме
-/// последних 3 дней и дней, которые ждут пересборки) → события стакана целыми днями (кроме последних 30 дней). Сделки,
-/// крипто-события, спецификации, отметки удалений, каталог, свечи истории, эталоны и отложенные <c>.bad</c> не удаляются
-/// никогда. Сегодняшний день UTC и файлы, менявшиеся последние 10 минут, не трогаются. Свободно на диске меньше 20 ГБ —
-/// только предупреждение. <see cref="Plan"/> — чистое решение без диска; <see cref="Apply"/> удаляет, сначала записав
-/// отметку (<see cref="RemovalHistory"/>) и строку журнала <c>logs\storage-ГГГГ-ММ.jsonl</c>.
+/// самое старое из разрешённого, пока занятое не станет ≤ 90 %: временные файлы программы (старше суток) → сырой журнал
+/// (кроме последних 3 дней; только дни, которые хранилище уже содержит целиком) → события стакана целыми днями (кроме
+/// последних 30 дней). Сделки, крипто-события, спецификации, отметки удалений, каталог, свечи истории, эталоны и
+/// отложенные <c>.bad</c> не удаляются никогда. Сегодняшний день UTC и файлы, менявшиеся последние 10 минут, не
+/// трогаются. Свободно на диске меньше 20 ГБ — только предупреждение. <see cref="Plan"/> — чистое решение без диска;
+/// <see cref="Apply"/> ещё раз проверяет каждый путь и удаляет, сначала записав отметку (<see cref="RemovalHistory"/>) и
+/// строку журнала <c>logs\storage-ГГГГ-ММ.jsonl</c>.
 /// </summary>
 public static class DiskBudget
 {
@@ -111,9 +113,33 @@ public static class DiskBudget
         }
     }
 
+    /// <summary>Папка данных — корень диска: временные файлы там не только наши, их бюджет не трогает.</summary>
+    public static bool IsDriveRoot(string dataRoot)
+    {
+        var full = System.IO.Path.GetFullPath(dataRoot);
+        return string.Equals(System.IO.Path.TrimEndingDirectorySeparator(full), System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetPathRoot(full) ?? string.Empty), StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
-    /// Решение по файлам каталога. <paramref name="awaitingRebuild"/> — дни журнала, которые ещё ждут пересборки;
-    /// <see langword="null"/> (узнать не удалось) — сырой журнал не удаляется вовсе.
+    /// Временный файл программы: всё в <c>tmp\</c> и <c>.rebuild\</c> папки данных, <c>*.tmp</c> и <c>*.merge</c> только в
+    /// папках инструментов (<c>{биржа}\{рынок}\{символ}\…</c>, <c>raw\{биржа}\{рынок}\{символ}\…</c>). Чужие файлы с
+    /// таким именем где-то ещё, свечи истории, эталоны и <c>.bad</c> — нет.
+    /// </summary>
+    public static bool IsOwnedTemp(string relative)
+    {
+        ArgumentNullException.ThrowIfNull(relative);
+        var parts = relative.Split('/');
+        var name = parts[^1];
+        if (parts.Any(p => p.Length == 0 || p == "." || p == "..") || name.Contains(".bad", StringComparison.Ordinal)) return false;
+        if (parts.Length >= 2 && parts[0] is "tmp" or ".rebuild") return true;
+        if (!name.EndsWith(".tmp", StringComparison.Ordinal) && !name.EndsWith(SegmentMerge.MergedSuffix, StringComparison.Ordinal)) return false;
+        if (parts.Length >= 4 && InstrumentId.TryParse($"{parts[0]}:{parts[1]}:{parts[2]}", out _)) return true;
+        return parts.Length >= 5 && parts[0] == "raw" && InstrumentId.TryParse($"{parts[1]}:{parts[2]}:{parts[3]}", out _);
+    }
+
+    /// <summary>
+    /// Решение по файлам каталога. <paramref name="journalDone"/> — дни журнала, которые хранилище уже содержит целиком
+    /// (только их можно удалить); <see langword="null"/> (узнать не удалось) — сырой журнал не удаляется вовсе.
     /// </summary>
     public static BudgetPlan Plan(
         IReadOnlyList<CatalogFile> files,
@@ -122,12 +148,12 @@ public static class DiskBudget
         long budgetBytes,
         long? freeBytes,
         DateTime utcNow,
-        IReadOnlySet<(InstrumentId Instrument, DateOnly Day)>? awaitingRebuild)
+        IReadOnlySet<(InstrumentId Instrument, DateOnly Day)>? journalDone)
     {
         ArgumentNullException.ThrowIfNull(files);
         ArgumentNullException.ThrowIfNull(loose);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(budgetBytes);
-        var groups = Candidates(files, loose, utcNow, awaitingRebuild).ToList();
+        var groups = Candidates(files, loose, utcNow, journalDone).ToList();
         var level = LevelOf(usedBytes, budgetBytes);
         var remove = new List<BudgetItem>();
         if (level == BudgetLevel.Critical)
@@ -156,7 +182,7 @@ public static class DiskBudget
         IReadOnlyList<CatalogFile> files,
         IReadOnlyList<CatalogLoose> loose,
         DateTime utcNow,
-        IReadOnlySet<(InstrumentId Instrument, DateOnly Day)>? awaitingRebuild)
+        IReadOnlySet<(InstrumentId Instrument, DateOnly Day)>? journalDone)
     {
         var today = DateOnly.FromDateTime(utcNow);
         var settled = utcNow - MarketCatalog.CloseAfter;
@@ -166,12 +192,12 @@ public static class DiskBudget
             yield return [new BudgetItem(file.Path, CatalogCategory.Temp, null, null, file.Bytes, null)];
         }
 
-        if (awaitingRebuild is not null)
+        if (journalDone is not null)
         {
             var journalLast = today.AddDays(-JournalKeepDays);
             var journal = files
                 .Where(f => f.Kind == CatalogKind.Journal && f.Day <= journalLast && f.Closed && f.ModifiedUtc <= settled)
-                .Where(f => !awaitingRebuild.Contains((f.Instrument, f.Day)))
+                .Where(f => journalDone.Contains((f.Instrument, f.Day)))
                 .OrderBy(f => f.Day)
                 .ThenBy(f => f.Path, StringComparer.Ordinal);
             foreach (var file in journal) yield return [Item(file)];
@@ -193,74 +219,151 @@ public static class DiskBudget
 
     private static BudgetItem Item(CatalogFile file) => new(file.Path, CatalogCategory.Of(file.Kind), file.Instrument, file.Day, file.Bytes, file.Sha256);
 
-    /// <summary>Временный файл, не менявшийся сутки; в свечах истории и эталонах ничего не удаляется даже с таким именем.</summary>
-    private static bool IsRemovableTemp(CatalogLoose file, DateTime utcNow)
-    {
-        var top = file.Path.Split('/')[0];
-        if (top is "history" or "fixtures") return false;
-        var temp = file.Category == CatalogCategory.Temp
-                   || (file.Category == CatalogCategory.Rebuild && file.Path.StartsWith(".rebuild/", StringComparison.Ordinal));
-        return temp && utcNow - file.ModifiedUtc >= TempMinAge;
-    }
+    /// <summary>Временный файл программы, не менявшийся сутки.</summary>
+    private static bool IsRemovableTemp(CatalogLoose file, DateTime utcNow) => IsOwnedTemp(file.Path) && utcNow - file.ModifiedUtc >= TempMinAge;
 
     /// <summary>
-    /// Удаляет <see cref="BudgetPlan.Remove"/>. Перед каждым файлом рынка — отметка в <c>removed.jsonl</c> инструмента
-    /// (не записалась — файл остаётся) и строка журнала удалений. Занятый файл или изменившийся за последние 10 минут
-    /// остаётся, удаление идёт дальше; следующая проверка попробует снова.
+    /// Удаляет <see cref="BudgetPlan.Remove"/> по группам (день стакана — все его файлы вместе). Каждый путь проверяется
+    /// ещё раз: удалить можно только сырой журнал, файл стакана и временный файл программы, только внутри папки данных и
+    /// только не менявшийся последние 10 минут. Файлы группы сначала открываются без права чтения для других
+    /// (<see cref="FileShare.Delete"/>): занят хоть один (окно читает, антивирус) — группа остаётся целиком и без
+    /// отметок. Потом — отметки в <c>removed.jsonl</c> (не записались — группа остаётся), строки журнала удалений и
+    /// удаление. Остановка проверяется между группами: удалённое до неё возвращается в итоге.
     /// </summary>
     public static BudgetRun Apply(string dataRoot, string logsDirectory, BudgetPlan plan, DateTime utcNow, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        var root = System.IO.Path.GetFullPath(dataRoot);
+        var root = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(dataRoot));
+        var driveRoot = IsDriveRoot(root);
         var removed = new List<BudgetItem>();
         var kept = new List<BudgetKept>();
         var used = plan.UsedBytes;
-        foreach (var item in plan.Remove)
+        foreach (var group in Groups(plan.Remove))
         {
-            cancel.ThrowIfCancellationRequested();
-            var full = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, item.Path.Replace('/', System.IO.Path.DirectorySeparatorChar)));
-            if (!full.StartsWith(root.TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal))
-            {
-                kept.Add(new BudgetKept(item, "путь вне папки данных"));
-                continue;
-            }
-
-            var info = new FileInfo(full);
-            if (!info.Exists) continue; // уже удалён (повтор после сбоя, срок журнала)
-            if (info.LastWriteTimeUtc > utcNow - MarketCatalog.CloseAfter)
-            {
-                kept.Add(new BudgetKept(item, "файл менялся последние 10 минут"));
-                continue;
-            }
-
+            if (cancel.IsCancellationRequested) return new BudgetRun(removed, kept, Cancelled: true);
+            var open = new List<(BudgetItem Item, string Full, FileStream Probe)>();
             try
             {
-                if (item.Instrument is { } id)
+                var refused = Open(root, driveRoot, group, utcNow, open);
+                if (refused is null)
                 {
-                    RemovalHistory.Append(root, id, new RemovedFile(utcNow, item.Path, item.Category, item.Day, info.Length, item.Sha256, RemovalHistory.Budget));
+                    foreach (var (item, _, probe) in open)
+                    {
+                        if (item.Instrument is not { } id) continue;
+                        try
+                        {
+                            RemovalHistory.Append(root, id, new RemovedFile(utcNow, item.Path, item.Category, item.Day, probe.Length, item.Sha256, RemovalHistory.Budget));
+                        }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                        {
+                            refused = "не записана отметка удаления: " + e.Message;
+                            break;
+                        }
+                    }
+                }
+
+                if (refused is not null)
+                {
+                    kept.AddRange(group.Select(item => new BudgetKept(item, refused)));
+                    continue;
+                }
+
+                foreach (var (item, full, probe) in open)
+                {
+                    var bytes = probe.Length;
+                    Log(logsDirectory, utcNow, "remove", item, bytes, used, plan.BudgetBytes, null);
+                    try
+                    {
+                        File.Delete(full);
+                        used -= bytes;
+                        removed.Add(item with { Bytes = bytes });
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        kept.Add(new BudgetKept(item, e.Message));
+                        Log(logsDirectory, utcNow, "kept", item, bytes, used, plan.BudgetBytes, e.Message);
+                    }
                 }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            finally
             {
-                kept.Add(new BudgetKept(item, "не записана отметка удаления: " + e.Message));
-                continue;
-            }
-
-            Log(logsDirectory, utcNow, "remove", item, info.Length, used, plan.BudgetBytes, null);
-            try
-            {
-                File.Delete(full);
-                used -= info.Length;
-                removed.Add(item with { Bytes = info.Length });
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                kept.Add(new BudgetKept(item, e.Message));
-                Log(logsDirectory, utcNow, "kept", item, info.Length, used, plan.BudgetBytes, e.Message);
+                foreach (var (_, _, probe) in open) probe.Dispose();
             }
         }
 
         return new BudgetRun(removed, kept);
+    }
+
+    /// <summary>День стакана — одна группа; остальное — по файлу.</summary>
+    private static IEnumerable<List<BudgetItem>> Groups(IReadOnlyList<BudgetItem> items)
+    {
+        List<BudgetItem>? book = null;
+        foreach (var item in items)
+        {
+            if (item.Category == CatalogCategory.Book && book is { Count: > 0 } && book[0].Instrument == item.Instrument && book[0].Day == item.Day)
+            {
+                book.Add(item);
+                continue;
+            }
+
+            if (book is not null) yield return book;
+            book = null;
+            if (item.Category == CatalogCategory.Book) book = [item];
+            else yield return [item];
+        }
+
+        if (book is not null) yield return book;
+    }
+
+    /// <summary>
+    /// Проверяет и открывает файлы группы. <see langword="null"/> — всё открыто (пропавшие файлы пропущены), иначе — почему
+    /// группа остаётся.
+    /// </summary>
+    private static string? Open(string root, bool driveRoot, List<BudgetItem> group, DateTime utcNow, List<(BudgetItem Item, string Full, FileStream Probe)> open)
+    {
+        foreach (var item in group)
+        {
+            if (Refuse(item, driveRoot) is { } reason) return reason;
+            var full = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, item.Path.Replace('/', System.IO.Path.DirectorySeparatorChar)));
+            if (!full.StartsWith(root + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal)) return "путь вне папки данных";
+            if (!File.Exists(full)) continue; // уже удалён (повтор после сбоя, срок журнала)
+            if (File.GetLastWriteTimeUtc(full) > utcNow - MarketCatalog.CloseAfter) return "файл менялся последние 10 минут";
+            try
+            {
+                open.Add((item, full, new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Delete)));
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // удалён между проверкой и открытием
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return "файл занят: " + e.Message;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Вторая проверка пути: план — открытый тип, удаляется только то, что разрешают правила, что бы в нём ни было.</summary>
+    private static string? Refuse(BudgetItem item, bool driveRoot)
+    {
+        if (item.Category == CatalogCategory.Temp)
+        {
+            if (driveRoot) return "папка данных — корень диска: временные файлы не трогаем";
+            return IsOwnedTemp(item.Path) ? null : "не временный файл программы";
+        }
+
+        var expected = item.Category switch
+        {
+            CatalogCategory.Journal => CatalogKind.Journal,
+            CatalogCategory.Book => CatalogKind.Book,
+            _ => (CatalogKind?)null,
+        };
+        if (expected is null) return "такие файлы бюджет не удаляет";
+        return MarketCatalog.TryClassify(item.Path, out var kind, out var instrument, out var day) && kind == expected && instrument == item.Instrument && day == item.Day
+            ? null
+            : "путь не совпадает с видом файла";
     }
 
     /// <summary>Журнал удалений для человека. Не записался (нет папки, диск занят) — удаление не останавливается: отметка уже в данных.</summary>

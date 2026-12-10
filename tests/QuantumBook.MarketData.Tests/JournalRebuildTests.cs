@@ -185,6 +185,42 @@ public sealed class JournalRebuildTests : IDisposable
     }
 
     [Fact]
+    public async Task Бюджет_удаляет_журнал_только_за_дни_целиком_в_хранилище()
+    {
+        await WriteJournal(Session(Specs.Day + 3_600_000_000, 1000, 100));
+        Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1))); // хранилища дня нет
+
+        var plan = JournalRebuild.Plan(_root, Spec.Id, Day.AddDays(1), DateTime.UtcNow.AddHours(1));
+        await JournalRebuild.RebuildAsync(_root, Spec, plan, cancel: TestContext.Current.CancellationToken);
+        Assert.Equal([Day], JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1))); // перенесён
+        Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day)); // сегодняшний — никогда
+
+        // Без отметок: файлы дня начаты с начала журнала — годится; файл дня не читается — нет.
+        File.Delete(RebuildMarks.PathOf(_root, Spec.Id));
+        Assert.Equal([Day], JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+        var trades = SegmentFormat.FilePath(_root, Spec.Id, Day, SegmentKind.Trades, "agg");
+        var bytes = File.ReadAllBytes(trades);
+        bytes[0] ^= 0xFF;
+        File.WriteAllBytes(trades, bytes);
+        Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+    }
+
+    [Fact]
+    public async Task День_перехода_и_прерванный_перенос_не_годятся_для_удаления_журнала()
+    {
+        var before = Session(Specs.Day + 3_600_000_000, 1000, 100);
+        var live = Session(Specs.Day + 7_200_000_000, 2000, 500);
+        await WriteJournal(before, live);
+        await RecordLive(live);
+
+        Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1))); // живая запись началась позже журнала
+        RebuildMarks.Save(_root, Spec.Id, new RebuildMark(Day, Specs.Day + 7_200_000_000, Done: false));
+        Assert.Empty(JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+        RebuildMarks.Save(_root, Spec.Id, new RebuildMark(Day, Specs.Day + 7_200_000_000, Done: true));
+        Assert.Equal([Day], JournalRebuild.Settled(_root, Spec.Id, Day.AddDays(1)));
+    }
+
+    [Fact]
     public async Task Без_журнала_пересобирать_нечего()
     {
         Assert.Empty(JournalRebuild.Plan(_root, Spec.Id, Day, DateTime.UtcNow));

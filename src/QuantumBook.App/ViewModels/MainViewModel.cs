@@ -140,6 +140,8 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
             _measuredAt = DateTime.UtcNow;
             var disk = await DiskUsage.MeasureAsync(_settings.DataPath);
             DiskText = $"Данные: {Format.Gigabytes(disk.UsedBytes)} из {_settings.DiskBudgetGb} ГБ";
+            DiskWarn = DiskBad = false; // бюджет считает запись; пока её каталога нет — без цвета
+            DiskTip = null;
         }
     }
 

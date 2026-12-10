@@ -173,7 +173,8 @@ public sealed record StorageSnapshot(CatalogSummary? Summary, string? Status, bo
 
 /// <summary>
 /// Бюджет диска (<see cref="DiskBudget"/>): занято, бюджет, свободно на диске, уровень, превышен ли без возможности
-/// удалить, что уйдёт первым при нехватке места (<paramref name="Next"/>) и последние удаления (<paramref name="Recent"/>).
+/// удалить, что уйдёт первым при нехватке места (<paramref name="Next"/>), последние удаления (<paramref name="Recent"/>) и
+/// почему что-то не сделано (<paramref name="Error"/>: ошибка, отложенное удаление, неудалённый журнал).
 /// </summary>
 public sealed record BudgetSnapshot(
     long UsedBytes,

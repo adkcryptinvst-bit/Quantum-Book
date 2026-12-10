@@ -237,64 +237,90 @@ public sealed class MarketHost : IAsyncDisposable
     /// <summary>
     /// Бюджет диска после проверки каталога (<see cref="DiskBudget"/>, план 4А.7): с 95 % удаляет самое старое из
     /// разрешённого до 90 % и проверяет каталог ещё раз. Идёт под тем же замком, что пересборка, поэтому день журнала
-    /// не исчезает посреди пересборки. Сбой бюджета не ломает проверку каталога: он виден строкой в «Диагностике».
+    /// не исчезает посреди пересборки. Сбой решения или удаления не ломает проверку каталога: он виден строкой в
+    /// «Диагностике»; сбой повторной проверки каталога выходит наружу, как у обычной проверки.
     /// </summary>
     private CatalogRefresh ApplyBudget(MarketCatalog catalog, CatalogRefresh refresh, IProgress<string> report, CancellationToken cancel)
     {
+        BudgetRun? run = null;
+        BudgetPlan plan;
+        string? note = null;
         try
         {
             var now = DateTime.UtcNow;
-            var plan = PlanBudget(catalog, refresh, now);
-            if (plan.Remove.Count > 0)
+            (plan, note) = PlanBudget(catalog, refresh, now);
+            if (plan.Remove.Count > 0 && ClockSkew() is { } skew)
+            {
+                note = $"удаление отложено: часы ПК расходятся с биржей на {skew}";
+            }
+            else if (plan.Remove.Count > 0)
             {
                 report.Report($"бюджет диска: занято {DiskBudget.Percent(plan.UsedBytes, plan.BudgetBytes)} % — удаляю самое старое ({plan.Remove.Count} файлов, {StorageText.Gigabytes(plan.UsedBytes - plan.UsedAfter)} ГБ)…");
-                var run = DiskBudget.Apply(_dataRoot, _logs, plan, now, cancel);
+                run = DiskBudget.Apply(_dataRoot, _logs, plan, now, cancel);
                 foreach (var item in run.Removed) Remember(new BudgetLine(DiskBudget.Describe(item), item.Bytes, now));
                 foreach (var kept in run.Kept) Remember(new BudgetLine(DiskBudget.Describe(kept.Item), kept.Item.Bytes, now, kept.Error));
-                if (run.Removed.Count > 0)
-                {
-                    refresh = catalog.Refresh(full: false, report, cancel);
-                    plan = PlanBudget(catalog, refresh, DateTime.UtcNow);
-                }
             }
-
-            _budget = Budget(plan);
         }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
+        catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
         {
             _budget = (_budget ?? new BudgetSnapshot(refresh.Summary.TotalBytes, _budgetBytes, null, DiskBudget.LevelOf(refresh.Summary.TotalBytes, _budgetBytes), false, false, [], []))
-                with { Error = exception.Message, Recent = [.. _removedRecently] };
+                with { Error = "ошибка: " + exception.Message, Recent = [.. _removedRecently] };
+            return refresh;
         }
 
+        cancel.ThrowIfCancellationRequested();
+        if (run is { Removed.Count: > 0 })
+        {
+            refresh = catalog.Refresh(full: false, report, cancel); // сбой — как у обычной проверки: каталог откроется заново
+            try
+            {
+                (plan, note) = PlanBudget(catalog, refresh, DateTime.UtcNow);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
+            {
+                note = "ошибка: " + exception.Message;
+            }
+        }
+
+        _budget = Budget(plan, note);
         return refresh;
     }
 
+    /// <summary>Часы ПК расходятся с биржей больше чем на час: «сегодня» по ним ненадёжно, удалять по датам нельзя.</summary>
+    private string? ClockSkew()
+    {
+        var worst = Venues.Select(v => v.Session?.Status.ClockOffsetMs).Where(o => o is not null).Select(o => Math.Abs(o!.Value)).DefaultIfEmpty(0).Max();
+        return worst > TimeSpan.FromHours(1).TotalMilliseconds
+            ? (worst / 3_600_000).ToString("0.#", CultureInfo.GetCultureInfo("ru-RU")) + " ч"
+            : null;
+    }
+
     /// <summary>
-    /// Решение бюджета по каталогу. Дни журнала, которые ещё ждут пересборки, защищены; не удалось узнать их
-    /// (журнал не читается) — сырой журнал в этот раз не удаляется вовсе.
+    /// Решение бюджета по каталогу. Сырой журнал удаляется только за дни, которые хранилище уже содержит целиком
+    /// (<see cref="JournalRebuild.Settled"/>); не удалось узнать — журнал в этот раз не удаляется вовсе (причина — во
+    /// втором значении). Папка данных — корень диска: временные файлы не трогаются.
     /// </summary>
-    private BudgetPlan PlanBudget(MarketCatalog catalog, CatalogRefresh refresh, DateTime now)
+    private (BudgetPlan Plan, string? Note) PlanBudget(MarketCatalog catalog, CatalogRefresh refresh, DateTime now)
     {
         var files = catalog.Files();
         var today = DateOnly.FromDateTime(now);
-        HashSet<(InstrumentId Instrument, DateOnly Day)>? awaiting = [];
+        HashSet<(InstrumentId Instrument, DateOnly Day)>? done = [];
+        string? note = null;
         try
         {
             foreach (var id in files.Where(f => f.Kind == CatalogKind.Journal).Select(f => f.Instrument).Distinct())
             {
-                foreach (var day in JournalRebuild.Plan(_dataRoot, id, today, now)) awaiting.Add((id, day.Day));
+                foreach (var day in JournalRebuild.Settled(_dataRoot, id, today)) done.Add((id, day));
             }
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
         {
-            awaiting = null;
+            done = null;
+            note = "сырой журнал в этот раз не удаляется: не прочитаны отметки пересборки (" + exception.Message + ")";
         }
 
-        return DiskBudget.Plan(files, refresh.Loose ?? [], refresh.Summary.TotalBytes, _budgetBytes, DiskBudget.FreeBytes(_dataRoot), now, awaiting);
+        var loose = DiskBudget.IsDriveRoot(_dataRoot) ? [] : refresh.Loose ?? [];
+        return (DiskBudget.Plan(files, loose, refresh.Summary.TotalBytes, _budgetBytes, DiskBudget.FreeBytes(_dataRoot), now, done), note);
     }
 
     private const int RecentShown = 5;
@@ -305,7 +331,7 @@ public sealed class MarketHost : IAsyncDisposable
         if (_removedRecently.Count > RecentShown) _removedRecently.RemoveRange(RecentShown, _removedRecently.Count - RecentShown);
     }
 
-    private BudgetSnapshot Budget(BudgetPlan plan) => new(
+    private BudgetSnapshot Budget(BudgetPlan plan, string? note) => new(
         plan.UsedBytes,
         plan.BudgetBytes,
         plan.FreeBytes,
@@ -313,7 +339,8 @@ public sealed class MarketHost : IAsyncDisposable
         plan.LowDisk,
         plan.Exceeded,
         [.. plan.Next.Select(item => new BudgetLine(DiskBudget.Describe(item), item.Bytes))],
-        [.. _removedRecently]);
+        [.. _removedRecently],
+        note);
 
     /// <summary>
     /// Через минуту после запуска (живые соединения уже подняты) и дальше раз в час — пересборка прошлых дней, которых
@@ -364,6 +391,16 @@ public sealed class MarketHost : IAsyncDisposable
             await _catalogGate.WaitAsync(_stop.Token).ConfigureAwait(false);
             try
             {
+                // План заново под замком: пока ждали, бюджет диска мог удалить дни журнала, а проверка каталога — закончиться.
+                now = DateTime.UtcNow;
+                plan = JournalRebuild.Plan(_dataRoot, venue.Id, DateOnly.FromDateTime(now), now);
+                if (plan.Count == 0)
+                {
+                    venue.Rebuild = null;
+                    return;
+                }
+
+                days = string.Join(", ", plan.Select(p => p.Day.ToString("dd.MM", CultureInfo.InvariantCulture) + (p.BeforeRecvUs is null ? string.Empty : " (часть)")));
                 venue.Rebuild = $"пересборка из журнала: {days}…";
                 result = await Task.Run(() => JournalRebuild.RebuildAsync(_dataRoot, spec, plan, venue.Store, new InlineProgress(m => venue.Rebuild = m), _stop.Token)).ConfigureAwait(false);
             }

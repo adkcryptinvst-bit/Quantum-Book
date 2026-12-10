@@ -235,7 +235,7 @@ public static class StorageText
         };
         if (budget.Exceeded)
         {
-            lines.Add($"БЮДЖЕТ ПРЕВЫШЕН: по правилам удалить больше нечего (сделки, свечи и последние дни под защитой) — увеличьте бюджет или освободите место");
+            lines.Add($"БЮДЖЕТ ПРЕВЫШЕН: по правилам место до {DiskBudget.TargetPercent} % не освободить (сделки, свечи и последние дни под защитой) — увеличьте бюджет или освободите место");
         }
         else if (budget.Level == BudgetLevel.Critical)
         {
@@ -256,7 +256,7 @@ public static class StorageText
                 r.What + (r.AtUtc is { } at ? $" {at.ToLocalTime():dd.MM HH:mm}" : string.Empty) + (r.Error is { } error ? $" — НЕ УДАЛЁН: {error}" : string.Empty))));
         }
 
-        if (budget.Error is { } failure) lines.Add("Бюджет: ошибка — " + failure);
+        if (budget.Error is { } note) lines.Add("Бюджет: " + note);
         return string.Join("\n", lines);
     }
 

@@ -111,6 +111,44 @@ public static class JournalRebuild
         return plan;
     }
 
+    /// <summary>
+    /// Дни журнала, которые хранилище уже содержит целиком, — только их бюджет диска может удалить (план 4А.7): пересборка
+    /// отметила день перенесённым, или каждый файл дня начат не позже минуты от начала журнала (живая запись с начала
+    /// журнала этого дня). Всё, что решить не удалось — нет файлов дня, файл или журнал не читается, перенос прерван, —
+    /// не входит. В отличие от <see cref="Plan"/> ничего не откладывает и ничего не удаляет.
+    /// </summary>
+    public static IReadOnlySet<DateOnly> Settled(string dataRoot, InstrumentId id, DateOnly today)
+    {
+        var marks = RebuildMarks.Read(dataRoot, id);
+        var settled = new HashSet<DateOnly>();
+        foreach (var (day, journal) in RawJournalReader.Files(dataRoot, id))
+        {
+            if (day >= today) continue;
+            if (marks.TryGetValue(day, out var mark))
+            {
+                if (mark.Done) settled.Add(day);
+                continue;
+            }
+
+            try
+            {
+                var dir = SegmentFormat.DayDirectory(dataRoot, id, day);
+                var segments = Directory.Exists(dir) ? Directory.GetFiles(dir).Where(IsSegment).ToList() : [];
+                if (segments.Count == 0) continue;
+                var starts = segments.Select(FirstRecvUs).ToList();
+                if (starts.Any(t => t is null)) continue;
+                var journalStart = RawJournalReader.Read(journal).Select(r => (long?)r.RecvTimeUs).FirstOrDefault();
+                if (journalStart is { } first && starts.All(t => t!.Value - first <= MinimumPartUs)) settled.Add(day);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)
+            {
+                // Не решить — день остаётся.
+            }
+        }
+
+        return settled;
+    }
+
     private static bool IsSegment(string path) => path.EndsWith(".qbt", StringComparison.Ordinal) || path.EndsWith(".qbb", StringComparison.Ordinal) || path.EndsWith(".qbm", StringComparison.Ordinal);
 
     /// <summary>Время получения первой записи файла (у живой записи — начало её сессии в этот день).</summary>

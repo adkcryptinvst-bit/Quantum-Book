@@ -358,7 +358,7 @@ public sealed class MarketCatalog : IDisposable
                 var category = OtherCategory(relative);
                 var (count, bytes) = usage.GetValueOrDefault(category);
                 usage[category] = (count + 1, bytes + info.Length);
-                if (category == CatalogCategory.Temp || (category == CatalogCategory.Rebuild && relative.StartsWith(JournalRebuildTemp, StringComparison.Ordinal)))
+                if (DiskBudget.IsOwnedTemp(relative))
                 {
                     loose.Add(new CatalogLoose(relative, category, info.Length, info.LastWriteTimeUtc));
                 }
@@ -943,8 +943,19 @@ public sealed class MarketCatalog : IDisposable
         return null;
     }
 
-    /// <summary>Временная папка пересборки (<c>JournalRebuild.TempDirectory</c> в записи).</summary>
-    private const string JournalRebuildTemp = ".rebuild/";
+    /// <summary>Файл рынка по пути от папки данных (разделитель <c>/</c>): вид, инструмент, день.</summary>
+    public static bool TryClassify(string relative, out CatalogKind kind, out InstrumentId instrument, out DateOnly day)
+    {
+        ArgumentNullException.ThrowIfNull(relative);
+        if (relative.Split('/').Any(p => p is "" or "." or "..") || Classify(relative) is not { } place)
+        {
+            (kind, instrument, day) = (default, default, default);
+            return false;
+        }
+
+        (kind, instrument, day) = (place.Kind, place.Instrument, place.Day);
+        return true;
+    }
 
     private static string OtherCategory(string relative)
     {

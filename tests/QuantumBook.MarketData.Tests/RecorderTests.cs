@@ -250,6 +250,18 @@ public sealed class RecorderTests
     }
 
     [Fact]
+    public void Снимок_записи_старше_бюджета_читается_без_него()
+    {
+        var json = System.Text.Json.Nodes.JsonNode.Parse(RecorderProtocol.Serialize(new RecorderResponse { Ok = true, Snapshot = Sample() }))!;
+        Assert.True(json["snapshot"]!["storage"]!.AsObject().Remove("budget"));
+
+        var parsed = RecorderProtocol.ParseResponse(System.Text.Encoding.UTF8.GetBytes(json.ToJsonString()));
+
+        Assert.Null(parsed!.Snapshot!.Storage!.Budget);
+        Assert.Equivalent(Sample().Storage!.Summary, parsed.Snapshot.Storage.Summary, strict: true);
+    }
+
+    [Fact]
     public void Строки_бюджета_диска()
     {
         var budget = new BudgetSnapshot(96L << 30, 100L << 30, 15L << 30, BudgetLevel.Critical, true, false,
@@ -265,11 +277,11 @@ public sealed class RecorderTests
         Assert.Contains("Удалено по бюджету: стакан Bybit BTCUSDT 01.10.2026 book-diff.qbb ", text, StringComparison.Ordinal);
         Assert.Contains("временные tmp/x.part — НЕ УДАЛЁН: файл занят", text, StringComparison.Ordinal);
 
-        var exceeded = StorageText.Budget(budget with { Exceeded = true, LowDisk = false, Next = [], Recent = [], FreeBytes = null, Error = "журнал не читается" });
+        var exceeded = StorageText.Budget(budget with { Exceeded = true, LowDisk = false, Next = [], Recent = [], FreeBytes = null, Error = "ошибка: журнал не читается" });
         Assert.Contains("БЮДЖЕТ ПРЕВЫШЕН", exceeded, StringComparison.Ordinal);
         Assert.Contains("свободное место на диске неизвестно", exceeded, StringComparison.Ordinal);
         Assert.Contains("При нехватке места удалять пока нечего", exceeded, StringComparison.Ordinal);
-        Assert.Contains("Бюджет: ошибка — журнал не читается", exceeded, StringComparison.Ordinal);
+        Assert.Contains("Бюджет: ошибка: журнал не читается", exceeded, StringComparison.Ordinal);
         Assert.DoesNotContain("МАЛО МЕСТА", exceeded, StringComparison.Ordinal);
 
         var warning = StorageText.Budget(budget with { UsedBytes = 80L << 30, Level = BudgetLevel.Warning, LowDisk = false });

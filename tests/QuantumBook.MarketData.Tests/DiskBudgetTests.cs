@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using QuantumBook.MarketData.Instruments;
@@ -19,7 +20,6 @@ public sealed class DiskBudgetTests : IDisposable
     private static readonly InstrumentId Bybit = Specs.BybitPerp.Id;
     private static readonly DateTime Now = new(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
     private static readonly DateOnly Today = DateOnly.FromDateTime(Now);
-    private static readonly HashSet<(InstrumentId Instrument, DateOnly Day)> NothingAwaits = [];
 
     private readonly string _root = Path.Combine(Path.GetTempPath(), "qb-budget-" + Guid.NewGuid().ToString("N"));
 
@@ -49,8 +49,12 @@ public sealed class DiskBudgetTests : IDisposable
     private static CatalogLoose Loose(string path, long bytes, double hoursAgo, string category = CatalogCategory.Temp)
         => new(path, category, bytes, Now.AddHours(-hoursAgo));
 
-    private static BudgetPlan Plan(IReadOnlyList<CatalogFile> files, long used, IReadOnlyList<CatalogLoose>? loose = null, long? free = 500 * Gb, IReadOnlySet<(InstrumentId, DateOnly)>? awaiting = null)
-        => DiskBudget.Plan(files, loose ?? [], used, Budget, free, Now, awaiting ?? NothingAwaits);
+    /// <summary>Все дни журнала из <paramref name="files"/> — уже в хранилище целиком.</summary>
+    private static HashSet<(InstrumentId, DateOnly)> AllDone(IEnumerable<CatalogFile> files)
+        => [.. files.Where(f => f.Kind == CatalogKind.Journal).Select(f => (f.Instrument, f.Day))];
+
+    private static BudgetPlan Plan(IReadOnlyList<CatalogFile> files, long used, IReadOnlyList<CatalogLoose>? loose = null, long? free = 500 * Gb, IReadOnlySet<(InstrumentId, DateOnly)>? done = null)
+        => DiskBudget.Plan(files, loose ?? [], used, Budget, free, Now, done ?? AllDone(files));
 
     [Fact]
     public void Пороги_80_95_и_удаление_до_90()
@@ -109,7 +113,7 @@ public sealed class DiskBudgetTests : IDisposable
     }
 
     [Fact]
-    public void Последние_3_дня_журнала_и_30_дней_стакана_и_ждущие_пересборки_защищены()
+    public void Последние_3_дня_журнала_и_30_дней_стакана_и_дни_не_в_хранилище_защищены()
     {
         List<CatalogFile> files =
         [
@@ -121,15 +125,17 @@ public sealed class DiskBudgetTests : IDisposable
             File(CatalogKind.Book, 29, Gb),
             File(CatalogKind.Book, 30, Gb),
         ];
-        var awaiting = new HashSet<(InstrumentId, DateOnly)> { (Btc, Today.AddDays(-4)) };
+        // День −4 хранилище целиком ещё не содержит (ждёт пересборки, не прочитан или перенос прерван).
+        var done = AllDone(files);
+        done.Remove((Btc, Today.AddDays(-4)));
 
-        var plan = Plan(files, 200 * Gb, awaiting: awaiting);
+        var plan = Plan(files, 200 * Gb, done: done);
 
         Assert.Equal([files[3].Path, files[6].Path], plan.Remove.Select(r => r.Path));
         Assert.True(plan.Exceeded);
 
         // Дни, ждущие пересборки, узнать не удалось — сырой журнал не удаляется вовсе.
-        var unknown = DiskBudget.Plan(files, [], 200 * Gb, Budget, null, Now, awaitingRebuild: null);
+        var unknown = DiskBudget.Plan(files, [], 200 * Gb, Budget, null, Now, journalDone: null);
         Assert.Equal([files[6].Path], unknown.Remove.Select(r => r.Path));
     }
 
@@ -162,19 +168,39 @@ public sealed class DiskBudgetTests : IDisposable
             File(CatalogKind.Events, 400, Gb),
             File(CatalogKind.Trades, 40, 50 * Gb, Bybit),
         ];
-        var loose = new[]
-        {
-            Loose("history/binance/linear_perp/BTCUSDT/candles/1h/x.tmp", Gb, 1000),
-            Loose("fixtures/20261209/trades.jsonl.tmp", Gb, 1000),
-            Loose("binance/linear_perp/BTCUSDT/rebuild.json", Gb, 1000, CatalogCategory.Rebuild),
-        };
-
-        var plan = Plan(files, 200 * Gb, loose);
+        var plan = Plan(files, 200 * Gb);
 
         Assert.Empty(plan.Remove);
         Assert.Empty(plan.Next);
         Assert.Equal(BudgetLevel.Critical, plan.Level);
         Assert.True(plan.Exceeded);
+    }
+
+    [Theory]
+    [InlineData("tmp/download.part", true)]
+    [InlineData("tmp/2026/x.zip", true)]
+    [InlineData(".rebuild/binance-linear_perp-BTCUSDT/binance/linear_perp/BTCUSDT/2026/12/01/trade-agg.qbt", true)]
+    [InlineData("binance/linear_perp/BTCUSDT/2026/12/01/trade-agg.qbt.merge", true)]
+    [InlineData("binance/linear_perp/BTCUSDT/rebuild.json.tmp", true)]
+    [InlineData("raw/bybit/linear_perp/BTCUSDT/2026-12-01.qraw.tmp", true)]
+    [InlineData("tmp", false)]
+    [InlineData("x.tmp", false)]
+    [InlineData("other/folder/x.tmp", false)]
+    [InlineData("other/folder/x/y.merge", false)]
+    [InlineData("Tmp/x.part", false)]
+    [InlineData("history/binance/linear_perp/BTCUSDT/candles/1h/x.tmp", false)]
+    [InlineData("fixtures/20261209/trades.jsonl.tmp", false)]
+    [InlineData("binance/linear_perp/BTCUSDT/2026/12/01/book-diff.qbb.bad.tmp", false)]
+    [InlineData("binance/linear_perp/BTCUSDT/rebuild.json", false)]
+    [InlineData("binance/linear_perp/BTCUSDT/2026/12/01/trade-agg.qbt", false)]
+    [InlineData("tmp/../binance/linear_perp/BTCUSDT/specs.jsonl", false)]
+    public void Временный_файл_только_программы(string path, bool owned) => Assert.Equal(owned, DiskBudget.IsOwnedTemp(path));
+
+    [Fact]
+    public void Корень_диска_узнаётся()
+    {
+        Assert.True(DiskBudget.IsDriveRoot(Path.GetPathRoot(Path.GetTempPath())!));
+        Assert.False(DiskBudget.IsDriveRoot(_root));
     }
 
     [Fact]
@@ -237,6 +263,7 @@ public sealed class DiskBudgetTests : IDisposable
 
         Assert.Equal(["tmp/x.part", journal.Path, book.Path], run.Removed.Select(r => r.Path));
         Assert.Equal(310, run.Bytes);
+        Assert.False(run.Cancelled);
         var kept = Assert.Single(run.Kept);
         Assert.Equal(fresh.Path, kept.Item.Path);
         Assert.Contains("10 минут", kept.Error, StringComparison.Ordinal);
@@ -292,9 +319,13 @@ public sealed class DiskBudgetTests : IDisposable
         }
 
         Assert.Equal([next.Path], run.Removed.Select(r => r.Path));
-        Assert.Equal(busy.Path, Assert.Single(run.Kept).Item.Path);
+        var kept = Assert.Single(run.Kept);
+        Assert.Equal(busy.Path, kept.Item.Path);
+        Assert.StartsWith("файл занят", kept.Error, StringComparison.Ordinal);
+        Assert.True(System.IO.File.Exists(Path.Combine(_root, busy.Path)));
+        Assert.Equal([next.Path], RemovalHistory.Read(_root, Btc).Files.Select(f => f.Path)); // у занятого — ни отметки, ни строки
         var log = System.IO.File.ReadAllLines(Path.Combine(_root, "logs", "storage-2026-12.jsonl"));
-        Assert.Equal(["remove", "kept", "remove"], log.Select(l => JsonDocument.Parse(l).RootElement.GetProperty("action").GetString()));
+        Assert.Equal(["remove"], log.Select(l => JsonDocument.Parse(l).RootElement.GetProperty("action").GetString()));
     }
 
     [Fact]
@@ -337,7 +368,8 @@ public sealed class DiskBudgetTests : IDisposable
             (refresh.Loose ?? []).Select(l => l.Path).Order(StringComparer.Ordinal));
 
         // Бюджет 10 КБ: всё занятое — больше 95 %; удаляется всё разрешённое, кроме последних 3 дней журнала.
-        var plan = DiskBudget.Plan(catalog.Files(), refresh.Loose!, refresh.Summary.TotalBytes, 10 * 1024, null, Now, NothingAwaits);
+        var done = new HashSet<(InstrumentId, DateOnly)> { (Btc, Today.AddDays(-10)), (Btc, Today.AddDays(-1)) };
+        var plan = DiskBudget.Plan(catalog.Files(), refresh.Loose!, refresh.Summary.TotalBytes, 10 * 1024, null, Now, done);
         Assert.Equal(3, plan.Remove.Count);
         DiskBudget.Apply(_root, Path.Combine(_root, "logs"), plan, Now, TestContext.Current.CancellationToken);
         catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
@@ -348,6 +380,126 @@ public sealed class DiskBudgetTests : IDisposable
         Assert.Equal([Rel(_root, journalOld)], RemovalHistory.Read(_root, Btc).Files.Select(f => f.Path));
         var usage = catalog.Summary.Usage.ToDictionary(u => u.Category, u => u.Files);
         Assert.Equal(1, usage[CatalogCategory.Instruments]); // removed.jsonl считается справочником инструмента, не «прочим»
+    }
+
+    [Fact]
+    public void День_стакана_остаётся_целиком_если_один_его_файл_нельзя_удалить()
+    {
+        var diff = File(CatalogKind.Book, 40, 100, variant: "diff");
+        var snap = File(CatalogKind.Book, 40, 100, variant: "snap");
+        var older = File(CatalogKind.Book, 41, 100, variant: "diff");
+        Put(diff.Path, 100, Now.AddDays(-5));
+        Put(snap.Path, 100, Now.AddMinutes(-1)); // этот файл только что менялся
+        Put(older.Path, 100, Now.AddDays(-5));
+        var plan = new BudgetPlan(96 * Gb, Budget, null, BudgetLevel.Critical, false, [Item(older), Item(diff), Item(snap)], []);
+
+        var run = DiskBudget.Apply(_root, Path.Combine(_root, "logs"), plan, Now, TestContext.Current.CancellationToken);
+
+        Assert.Equal([older.Path], run.Removed.Select(r => r.Path));
+        Assert.Equal([diff.Path, snap.Path], run.Kept.Select(k => k.Item.Path));
+        Assert.True(System.IO.File.Exists(Path.Combine(_root, diff.Path)));
+        Assert.Equal([older.Path], RemovalHistory.Read(_root, Btc).Files.Select(f => f.Path));
+    }
+
+    [Fact]
+    public void Удаление_перепроверяет_каждый_путь()
+    {
+        var old = Now.AddDays(-5);
+        var trades = Rel(_root, SegmentFormat.FilePath(_root, Btc, Today.AddDays(-40), SegmentKind.Trades, "agg"));
+        var events = Rel(_root, SegmentFormat.FilePath(_root, Btc, Today.AddDays(-40), SegmentKind.Events, string.Empty));
+        var specs = Rel(_root, SpecHistory.PathOf(_root, Btc));
+        foreach (var path in new[] { trades, events, specs, "other/x.tmp", "history/a/x.tmp" }) Put(path, 10, old);
+        var journal = File(CatalogKind.Journal, 20, 10);
+        Put(journal.Path, 10, old);
+        BudgetItem[] items =
+        [
+            new(trades, CatalogCategory.Journal, Btc, Today.AddDays(-40), 10, null), // путь сделок под видом журнала
+            new(events, CatalogCategory.Book, Btc, Today.AddDays(-40), 10, null),
+            new(trades, CatalogCategory.Trades, Btc, Today.AddDays(-40), 10, null),
+            new(specs, CatalogCategory.Instruments, Btc, null, 10, null),
+            new("other/x.tmp", CatalogCategory.Temp, null, null, 10, null),
+            new("history/a/x.tmp", CatalogCategory.Temp, null, null, 10, null),
+            Item(journal) with { Day = Today.AddDays(-21) }, // день не совпадает с путём
+        ];
+        var plan = new BudgetPlan(96 * Gb, Budget, null, BudgetLevel.Critical, false, items, []);
+
+        var run = DiskBudget.Apply(_root, Path.Combine(_root, "logs"), plan, Now, TestContext.Current.CancellationToken);
+
+        Assert.Empty(run.Removed);
+        Assert.Equal(items.Length, run.Kept.Count);
+        Assert.All(new[] { trades, events, specs, "other/x.tmp", "history/a/x.tmp", journal.Path }, p => Assert.True(System.IO.File.Exists(Path.Combine(_root, p)), p));
+        Assert.False(System.IO.File.Exists(RemovalHistory.PathOf(_root, Btc)));
+    }
+
+    [Fact]
+    public void Остановка_между_днями_возвращает_удалённое()
+    {
+        var journal = File(CatalogKind.Journal, 20, 10);
+        Put(journal.Path, 10, Now.AddDays(-5));
+        var plan = new BudgetPlan(96 * Gb, Budget, null, BudgetLevel.Critical, false, [Item(journal)], []);
+
+        var run = DiskBudget.Apply(_root, Path.Combine(_root, "logs"), plan, Now, new CancellationToken(canceled: true));
+
+        Assert.True(run.Cancelled);
+        Assert.Empty(run.Removed);
+        Assert.True(System.IO.File.Exists(Path.Combine(_root, journal.Path)));
+    }
+
+    /// <summary>Сегмент из одного блока с одной записью.</summary>
+    private string Segment(SegmentKind kind, string variant, DateOnly day)
+    {
+        var path = SegmentFormat.FilePath(_root, Btc, day, kind, variant);
+        using (var appender = SegmentAppender.Open(path, kind, Btc, day, variant, 3))
+        {
+            appender.Add(((day.ToDateTime(TimeOnly.MinValue) - DateTime.UnixEpoch).Ticks / 10) + 1_000_000, 0, (_, buffer) => buffer.Write<byte>([7]));
+            appender.CloseBlock();
+        }
+
+        System.IO.File.SetLastWriteTimeUtc(path, day.AddDays(1).ToDateTime(new TimeOnly(1, 0), DateTimeKind.Utc));
+        return path;
+    }
+
+    [Fact]
+    public void При_200_процентах_уходит_только_разрешённое()
+    {
+        var old = Now.AddDays(-50);
+        var day = Today.AddDays(-45);
+        var trades = Segment(SegmentKind.Trades, "agg", day);
+        var book = Segment(SegmentKind.Book, "diff", day);
+        var recentBook = Segment(SegmentKind.Book, "diff", Today.AddDays(-5));
+        var events = Put(Rel(_root, SegmentFormat.FilePath(_root, Btc, day, SegmentKind.Events, string.Empty)), 10, old);
+        string[] survivors =
+        [
+            Put("binance/linear_perp/BTCUSDT/2026/10/26/book-diff.qbb.bad", 100, old),
+            Put("binance/linear_perp/BTCUSDT/specs.jsonl", 100, old),
+            Put("binance/linear_perp/BTCUSDT/removed.jsonl", 100, old),
+            Put("binance/linear_perp/BTCUSDT/rebuild.json", 100, old),
+            Put("binance/linear_perp/BTCUSDT/instrument.json", 100, old),
+            Put("history/binance/linear_perp/BTCUSDT/candles/1h/x.tmp", 100, old),
+            Put("fixtures/20261209/trades.jsonl.tmp", 100, old),
+            Put("other.tmp", 100, old),
+            Put("notes/x.merge", 100, old),
+            Put("market.db.bad", 100, old),
+            trades,
+            events,
+            recentBook,
+        ];
+        var temp = Put("binance/linear_perp/BTCUSDT/2026/10/26/trade-agg.qbt.merge", 100, old);
+
+        using var catalog = MarketCatalog.Open(_root, new FixedClock(Now));
+        var refresh = catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+        var used = refresh.Summary.TotalBytes;
+        var plan = DiskBudget.Plan(catalog.Files(), refresh.Loose!, used, Math.Max(1, used / 2), null, Now, new HashSet<(InstrumentId, DateOnly)>());
+        Assert.Equal([Rel(_root, temp), Rel(_root, book)], plan.Remove.Select(r => r.Path));
+
+        DiskBudget.Apply(_root, Path.Combine(_root, "logs"), plan, Now, TestContext.Current.CancellationToken);
+        catalog.Refresh(full: false, cancel: TestContext.Current.CancellationToken);
+
+        Assert.All(survivors, p => Assert.True(System.IO.File.Exists(p), p));
+        Assert.True(System.IO.File.Exists(MarketCatalog.PathOf(_root)));
+        Assert.False(System.IO.File.Exists(book));
+        Assert.False(System.IO.File.Exists(temp));
+        Assert.True(DiskBudget.Plan(catalog.Files(), [], used, Math.Max(1, used / 2), null, Now, new HashSet<(InstrumentId, DateOnly)>()).Exceeded);
     }
 
     private sealed class FixedClock(DateTime now) : TimeProvider
