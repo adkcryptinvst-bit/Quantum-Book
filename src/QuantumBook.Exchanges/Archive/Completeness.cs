@@ -264,8 +264,9 @@ public static class Completeness
         private long _total, _matched, _byBackfill, _filledBefore, _absent, _extra, _fillExtra, _mismatched, _duplicates, _ourCount, _fillCount, _ranges;
         private long? _firstUs, _lastUs;
         private OurTrade? _lastMatched;
+        private OurTrade? _lastLive; // последняя совпавшая сделка, полученная вживую (не догрузкой REST)
         private OurTrade? _pending;
-        private (long FromUs, long ToUs, long Count, OurTrade? Before)? _open;
+        private (long FromUs, long ToUs, long Count, OurTrade? Before, OurTrade? BeforeLive)? _open;
 
         private static long Saturating(long value, long add)
             => add > 0 ? (value > long.MaxValue - add ? long.MaxValue : value + add) : (value < long.MinValue - add ? long.MinValue : value + add);
@@ -308,6 +309,7 @@ public static class Completeness
                 Done(trade.Key, mine.TimeUs);
                 Close(mine);
                 _lastMatched = mine;
+                if (!mine.Backfill) _lastLive = mine;
                 return;
             }
 
@@ -325,7 +327,7 @@ public static class Completeness
                 missing?.Invoke(trade);
             }
 
-            _open = _open is { } o ? (o.FromUs, trade.TimeUs, o.Count + 1, o.Before) : (trade.TimeUs, trade.TimeUs, 1, _lastMatched);
+            _open = _open is { } o ? (o.FromUs, trade.TimeUs, o.Count + 1, o.Before, o.BeforeLive) : (trade.TimeUs, trade.TimeUs, 1, _lastMatched, _lastLive);
         }
 
         public void Finish()
@@ -409,14 +411,14 @@ public static class Completeness
             if (_open is not { } o) return;
             _open = null;
             _ranges++;
-            var reason = Explain(o.FromUs, o.ToUs, o.Before, after);
+            var reason = Explain(o.FromUs, o.ToUs, o.Before, o.BeforeLive, after);
             var (ranges, trades) = _reasons.GetValueOrDefault(reason);
             _reasons[reason] = (ranges + 1, trades + o.Count);
             _largest.Add(new MissingRange(o.FromUs, o.ToUs, o.Count, reason));
             if (_largest.Count > LargestMissingShown) _largest.Remove(_largest.MinBy(r => r.Count)!);
         }
 
-        private MissingReason Explain(long fromUs, long toUs, OurTrade? before, OurTrade? after)
+        private MissingReason Explain(long fromUs, long toUs, OurTrade? before, OurTrade? beforeLive, OurTrade? after)
         {
             var from = before?.TimeUs ?? fromUs;
             var to = after?.TimeUs ?? toUs;
@@ -429,9 +431,10 @@ public static class Completeness
                     continue;
                 }
 
-                // Отметка без конца (запись остановилась, не закрыв её) длится до первой нашей сделки после её начала:
-                // если перед пропуском была наша сделка позже начала отметки, отметка к пропуску уже не относится.
-                if (before is not { } prior || mark.FromUs >= prior.TimeUs - MarkSlackUs) return MissingReason.Marked;
+                // Отметка без конца (запись остановилась, не закрыв её) длится до первой нашей сделки, полученной вживую
+                // после её начала (догрузка REST поток не восстанавливает): если перед пропуском была такая сделка позже
+                // начала отметки, отметка к пропуску уже не относится.
+                if (beforeLive is not { } prior || mark.FromUs >= prior.TimeUs - MarkSlackUs) return MissingReason.Marked;
             }
 
             if (before is not { } b || after is not { } a) return MissingReason.Outside;

@@ -118,7 +118,8 @@ public sealed class MarketHost : IAsyncDisposable
         _userAgent = "QuantumBook/" + version;
         _rest = new HttpRestTransport(_clock, _userAgent);
         _quality = new QualityLog(logsDirectory, dataRoot);
-        _backfill = new ArchiveBackfill(dataRoot, Path.Combine(logsDirectory, "reports"), _catalogGate, DownloadProblem, userAgent: _userAgent);
+        // Каталог забывает файл дозаполнения, который сверка заменила новым (под тем же замком _catalogGate).
+        _backfill = new ArchiveBackfill(dataRoot, Path.Combine(logsDirectory, "reports"), _catalogGate, DownloadProblem, userAgent: _userAgent, setAside: relative => (_catalog ??= MarketCatalog.Open(_dataRoot)).Forget(relative));
         Venues = [.. Instruments.Select(id => new MarketVenue(id, new RawJournalWriter(dataRoot, id), new MarketStore(dataRoot, id)))];
     }
 

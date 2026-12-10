@@ -78,7 +78,7 @@ public sealed class ArchiveDownloader : IDisposable
         {
             return new ArchiveFetch(ArchiveFetchState.Failed, exception.Message);
         }
-        catch (IOException exception) when (!cancel.IsCancellationRequested)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException && !cancel.IsCancellationRequested)
         {
             return new ArchiveFetch(ArchiveFetchState.Failed, exception.Message);
         }

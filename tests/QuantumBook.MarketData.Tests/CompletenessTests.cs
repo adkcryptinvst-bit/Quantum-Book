@@ -653,6 +653,16 @@ public sealed class CompletenessTests : IDisposable
         {
             var day = Assert.Single((await backfill.RunAsync(spec, null, force: false, null, TestContext.Current.CancellationToken)).Days);
             Assert.StartsWith("ПРОБЛЕМА", day.Text, StringComparison.Ordinal);
+
+            if (i == ArchiveBackfill.MaxProblems - 1)
+                break;
+
+            // Следующая попытка — не сразу: через час, потом через два… (временная помеха не набирает три неудачи за час).
+            var asked1 = handler.Asked.Count;
+            var waiting = Assert.Single((await backfill.RunAsync(spec, null, force: false, null, TestContext.Current.CancellationToken)).Days);
+            Assert.Contains("повтор около", waiting.Text, StringComparison.Ordinal);
+            Assert.Equal(asked1, handler.Asked.Count);
+            _now = _now.AddHours(1 << i).AddMinutes(1);
         }
 
         var asked = handler.Asked.Count;
@@ -782,16 +792,23 @@ public sealed class CompletenessTests : IDisposable
     }
 
     [Fact]
-    public void Архив_большого_дня_без_вечера_считается_обрезанным()
+    public void Архив_большого_дня_без_вечера_без_контрольной_суммы_считается_обрезанным()
     {
-        var spec = Specs.BinancePerp;
         var start = Completeness.DayStartUs(Day);
-        var rows = Enumerable.Range(1, 12_000).Select(i => $"{i},60000.0,0.001,{i},{i},{(start + (i * S)) / 1000},false"); // 00:00 … 03:20
-        var archive = Saved(Zip("a.csv", TradeArchives.BinanceHeader + "\n" + string.Join("\n", rows) + "\n"), "a.zip");
-        var mark = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, archive, DateTime.UtcNow, TestContext.Current.CancellationToken);
+        var bybit = Specs.BybitPerp;
+        var rows = Enumerable.Range(1, 12_000).Select(i => $"{(start + (i * S)) / 1_000_000}.5,BTCUSDT,Buy,0.001,60000.0,PlusTick,{new Guid(i, 0, 0, new byte[8]):D},0,1,1,0"); // 00:00 … 03:20
+        var gz = Gz("timestamp,symbol,side,size,price,tickDirection,trdMatchID,grossValue,homeNotional,foreignNotional,RPI\n" + string.Join("\n", rows) + "\n");
+        var mark = ArchiveBackfill.CheckDay(_root, Reports, bybit, Day, Saved(gz, "a.csv.gz"), DateTime.UtcNow, TestContext.Current.CancellationToken);
         Assert.Contains("обрезан", mark.Problem, StringComparison.Ordinal);
         Assert.Equal(0, mark.Filled);
-        Assert.False(File.Exists(TradeDay.ArchivePath(_root, spec.Id, Day, "agg")));
+        Assert.False(File.Exists(TradeDay.ArchivePath(_root, bybit.Id, Day, "raw")));
+
+        // У Binance архив проверен по CHECKSUM целиком: пустой вечер — это сбой биржи, а не обрезка; дозаполнение идёт.
+        var binance = Specs.BinancePerp;
+        var agg = Enumerable.Range(1, 12_000).Select(i => $"{i},60000.0,0.001,{i},{i},{(start + (i * S)) / 1000},false");
+        var ok = ArchiveBackfill.CheckDay(_root, Reports, binance, Day, Saved(Zip("a.csv", TradeArchives.BinanceHeader + "\n" + string.Join("\n", agg) + "\n"), "a.zip"), DateTime.UtcNow, TestContext.Current.CancellationToken);
+        Assert.Null(ok.Problem);
+        Assert.Equal(12_000, ok.Filled);
     }
 
     private sealed class StalledContent : HttpContent
@@ -896,7 +913,13 @@ public sealed class CompletenessTests : IDisposable
         await RecordOldBinance(Enumerable.Range(1, 20));
         using var handler = new ArchiveHandler(BinanceRoutes(Zip("a.csv", BinanceDay(Enumerable.Range(1, 20), i => i is 3 or 4 ? "x" : "60000.0"))));
         using var backfill = Backfill(handler);
-        for (var i = 0; i < ArchiveBackfill.MaxProblems; i++) _ = await backfill.RunAsync(spec, null, force: false, null, TestContext.Current.CancellationToken);
+        for (var i = 0; i < ArchiveBackfill.MaxProblems; i++)
+        {
+            _ = await backfill.RunAsync(spec, null, force: false, null, TestContext.Current.CancellationToken);
+            _now = _now.AddHours(1 << i).AddMinutes(1);
+        }
+
+        Assert.Equal(ArchiveBackfill.MaxProblems * 2, handler.Asked.Count);
         var asked = handler.Asked.Count;
         await RecordOldBinance([300]); // пересборка дописала день
         _ = await backfill.RunAsync(spec, null, force: false, null, TestContext.Current.CancellationToken);
@@ -918,17 +941,109 @@ public sealed class CompletenessTests : IDisposable
         Assert.Null(tail.Problem);
         Assert.Equal((3L, 0L), (tail.FilledBefore, tail.Filled));
 
-        // Испорченный блок посреди дозаполнения: оно наше — откладывается как .bad и собирается из архива заново.
+        // Испорченный блок посреди дозаполнения: оно наше — собирается из архива заново, старое откладывается как .bad,
+        // каталог его забывает (иначе новый файл выглядел бы подменой закрытого дня).
         var bytes = File.ReadAllBytes(fill);
         var header = SegmentFormat.FileHeader(SegmentKind.Trades, spec.Id, Day, "agg.archive").Length;
         bytes[header + SegmentFormat.BlockHeaderSize + 1] ^= 0xFF;
         File.WriteAllBytes(fill, bytes);
-        var repaired = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, archive, DateTime.UtcNow, TestContext.Current.CancellationToken);
+
+        // Архив не годится — испорченное остаётся на месте, причина в отметке.
+        var bad = Saved(Zip("bad.csv", BinanceDay(Enumerable.Range(1, 30), i => i is 5 or 6 ? "x" : "60000.0")), "bad.zip");
+        var kept = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, bad, DateTime.UtcNow, TestContext.Current.CancellationToken);
+        Assert.Contains("файл дозаполнения повреждён", kept.Problem, StringComparison.Ordinal);
+        Assert.Equal(bytes, File.ReadAllBytes(fill));
+        Assert.False(File.Exists(fill + ".bad"));
+
+        var forgotten = new List<string>();
+        var repaired = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, archive, DateTime.UtcNow, forgotten.Add, TestContext.Current.CancellationToken);
         Assert.Null(repaired.Problem);
         Assert.Equal((0L, 3L), (repaired.FilledBefore, repaired.Filled));
-        Assert.True(File.Exists(fill + ".bad"));
+        Assert.Equal(bytes, File.ReadAllBytes(fill + ".bad"));
         Assert.Null(SegmentReader.Scan(fill).Problem);
+        Assert.Equal(["binance/linear_perp/BTCUSDT/2026/12/02/trade-agg.archive.qbt"], forgotten);
         Assert.Contains("отложен как trade-agg.archive.qbt.bad", File.ReadAllText(ArchiveBackfill.ReportPath(Reports, spec.Id, Day)), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Каталог_после_замены_испорченного_дозаполнения_не_видит_подмены()
+    {
+        var spec = Specs.BinancePerp;
+        await RecordBinance(Enumerable.Range(1, 30).Where(i => i is < 10 or > 12));
+        var fill = TradeDay.ArchivePath(_root, spec.Id, Day, "agg");
+        var archive = Saved(Zip("a.csv", BinanceDay(Enumerable.Range(1, 30))), "a.zip");
+        _ = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, archive, DateTime.UtcNow, TestContext.Current.CancellationToken);
+        await RecordBinance([100]); // наш файл изменился — следующая сверка допишет ещё
+        _ = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, Saved(Zip("b.csv", BinanceDay(Enumerable.Range(1, 30).Append(50).Append(51))), "b.zip"), DateTime.UtcNow, TestContext.Current.CancellationToken);
+        var clock = new FixedClock(DateTimeOffset.UtcNow.AddDays(30));
+        using var catalog = MarketCatalog.Open(_root, clock);
+        catalog.Refresh(full: true, cancel: TestContext.Current.CancellationToken); // образец SHA-256 закрытого дня снят
+        Assert.Null(catalog.Files().Single(f => f.Path.EndsWith(".archive.qbt", StringComparison.Ordinal)).Problem);
+
+        var bytes = File.ReadAllBytes(fill);
+        bytes[SegmentFormat.FileHeader(SegmentKind.Trades, spec.Id, Day, "agg.archive").Length + SegmentFormat.BlockHeaderSize + 1] ^= 0xFF;
+        File.WriteAllBytes(fill, bytes);
+        var mark = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, Saved(Zip("c.csv", BinanceDay(Enumerable.Range(1, 30).Append(50).Append(51))), "c.zip"), DateTime.UtcNow, catalog.Forget, TestContext.Current.CancellationToken);
+        Assert.Null(mark.Problem);
+        Assert.True(new FileInfo(fill).Length < bytes.Length); // собранный заново файл короче: одна пачка вместо двух
+
+        catalog.Refresh(full: true, cancel: TestContext.Current.CancellationToken);
+        Assert.Null(catalog.Files().Single(f => f.Path.EndsWith(".archive.qbt", StringComparison.Ordinal)).Problem);
+    }
+
+    [Fact]
+    public void Отметка_без_конца_не_кончается_догруженной_сделкой()
+    {
+        var start = Completeness.DayStartUs(Day);
+        var archive = Enumerable.Range(1, 30).Select(i => new ArchiveTrade((ulong)i, start + H + (i * 10 * S), 600_000, 10, Aggressor.Buy)).ToList();
+        // Разрыв открыт после 10-й; REST догрузил 11–13, остальное (14–20) так и не пришло, отметка не закрыта.
+        var ours = archive.Where(a => (ulong)a.Key is <= 13 or > 20).Select(a => Our((ulong)a.Key, a.TimeUs, 600_000, backfill: (ulong)a.Key is >= 11 and <= 13, seq: (long)(ulong)a.Key + ((ulong)a.Key is >= 11 and <= 13 ? 1000 : 0), recvUs: a.TimeUs + ((ulong)a.Key is >= 11 and <= 13 ? 60 * S : 1000))).ToList();
+        MarkInterval[] open = [new(archive[9].TimeUs, null)];
+        var r = Completeness.Reconcile(Specs.BinancePerp, Day, archive, new ArchiveParseStats(), ours, open);
+        Assert.Equal((7L, 0L), (r.TradesFor(MissingReason.Marked), r.Unexplained));
+    }
+
+    [Fact]
+    public void Сбой_сверки_любого_рода_это_отметка_с_проблемой()
+    {
+        var spec = Specs.BinancePerp;
+        var fill = TradeDay.ArchivePath(_root, spec.Id, Day, "agg");
+        Directory.CreateDirectory(fill + TradeFillWriter.TempSuffix); // временный файл дозаполнения не создать
+        var archive = Saved(Zip("a.csv", BinanceDay(Enumerable.Range(1, 5))), "a.zip");
+        var mark = ArchiveBackfill.CheckDay(_root, Reports, spec, Day, archive, DateTime.UtcNow, TestContext.Current.CancellationToken);
+        Assert.StartsWith("сверка не удалась", mark.Problem, StringComparison.Ordinal);
+        Assert.Equal(mark, CompletenessLog.Latest(_root, spec.Id)[Day]);
+    }
+
+    [Fact]
+    public async Task Сбой_скачивания_одного_дня_не_останавливает_остальные_и_404_не_копит_задержку()
+    {
+        var spec = Specs.BinancePerp;
+        await RecordOldBinance(Enumerable.Range(1, 5));
+        _now = new DateTime(2026, 12, 4, 9, 0, 0, DateTimeKind.Utc); // вчера — 03.12 (пустой день внутри записи? нет: запись с 02.12)
+        var newest = "/data/futures/um/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-12-03.zip";
+        var calls = 0;
+        var routes = BinanceRoutes(Zip("a.csv", BinanceDay(Enumerable.Range(1, 5))));
+        routes[newest + ".CHECKSUM"] = () => ++calls <= 3 ? new HttpResponseMessage(HttpStatusCode.NotFound) : throw new InvalidOperationException("сбой обработчика");
+        using var handler = new ArchiveHandler(routes);
+        using var backfill = Backfill(handler);
+
+        for (var i = 0; i < 3; i++)
+        {
+            var pass = await backfill.RunAsync(spec, null, force: false, null, TestContext.Current.CancellationToken);
+            Assert.Contains("не опубликован", pass.Days.Single(d => d.Day == Day.AddDays(1)).Text, StringComparison.Ordinal);
+            _now = _now.AddHours(1).AddMinutes(1);
+        }
+
+        var failed = await backfill.RunAsync(spec, null, force: false, null, TestContext.Current.CancellationToken);
+        Assert.Contains("сбой обработчика", failed.Days.Single(d => d.Day == Day.AddDays(1)).Text, StringComparison.Ordinal);
+        Assert.NotNull(CompletenessLog.Latest(_root, spec.Id)[Day]); // старший день сверен, хотя новый упал
+
+        // После трёх 404 сбой ждёт час, а не сутки.
+        var asked = handler.Asked.Count(a => a.StartsWith(newest, StringComparison.Ordinal));
+        _now = _now.AddHours(1).AddMinutes(1);
+        _ = await backfill.RunAsync(spec, null, force: false, null, TestContext.Current.CancellationToken);
+        Assert.Equal(asked + 1, handler.Asked.Count(a => a.StartsWith(newest, StringComparison.Ordinal)));
     }
 
     [Fact]

@@ -44,6 +44,12 @@ public sealed class ArchiveBackfill : IDisposable
     /// <summary>Архив дня старше стольких дней так и не опубликован — спрашиваем раз в сутки.</summary>
     public const int FreshDays = 3;
 
+    /// <summary>
+    /// После стольких неудачных скачиваний подряд (не 404) день до перезапуска записи качается только по кнопке: испорченный
+    /// на стороне биржи файл не скачивается заново каждые сутки.
+    /// </summary>
+    public const int MaxFetchFailures = 5;
+
     /// <summary>Файл дня менялся недавно — ждём: живая запись ещё может дописать поздние сделки прошлого дня.</summary>
     public static readonly TimeSpan QuietPeriod = TimeSpan.FromMinutes(10);
 
@@ -62,12 +68,14 @@ public sealed class ArchiveBackfill : IDisposable
     private readonly Func<string?> _diskProblem;
     private readonly Func<DateTime> _utcNow;
     private readonly TimeSpan _pause;
+    private readonly Action<string>? _setAside;
     private readonly Dictionary<InstrumentId, VenueState> _states = []; // только под _run
     private readonly Dictionary<(InstrumentId, DateOnly), (string Key, bool Settled)> _settled = []; // только под _gate
 
     /// <param name="gate">Замок хранилища (общий с проверкой каталога, бюджетом диска и пересборкой).</param>
     /// <param name="diskProblem">Почему сейчас нельзя качать архивы (бюджет, свободное место); <see langword="null"/> — можно.</param>
     /// <param name="pause">Пауза между скачиваниями.</param>
+    /// <param name="setAside">Каталогу: забыть файл, который сверка заменила новым (вызывается под <paramref name="gate"/>).</param>
     public ArchiveBackfill(
         string dataRoot,
         string reportDirectory,
@@ -76,8 +84,10 @@ public sealed class ArchiveBackfill : IDisposable
         ArchiveDownloader? downloader = null,
         string userAgent = "QuantumBook/0.1",
         Func<DateTime>? utcNow = null,
-        TimeSpan? pause = null)
+        TimeSpan? pause = null,
+        Action<string>? setAside = null)
     {
+        _setAside = setAside;
         _dataRoot = dataRoot;
         _reports = reportDirectory;
         _gate = gate;
@@ -90,7 +100,8 @@ public sealed class ArchiveBackfill : IDisposable
 
     private sealed class VenueState
     {
-        public Dictionary<DateOnly, (DateTime At, string Why, int Failures)> Retry { get; } = [];
+        /// <summary>Повтор дня: когда, почему, неудачных скачиваний подряд, неудач подряд для задержки (404 обнуляет).</summary>
+        public Dictionary<DateOnly, (DateTime At, string Why, int Failures, int Attempts)> Retry { get; } = [];
         public DateTime LimitedUntil { get; set; }
         public string? Limited { get; set; }
     }
@@ -174,10 +185,19 @@ public sealed class ArchiveBackfill : IDisposable
                 continue;
             }
 
-            if (!force && state.Retry.TryGetValue(day, out var retry) && retry.At > now)
+            if (!force && state.Retry.TryGetValue(day, out var retry))
             {
-                days.Add(new BackfillDay(day, $"{retry.Why}; повтор около {Local(retry.At)}"));
-                continue;
+                if (retry.Failures >= MaxFetchFailures)
+                {
+                    days.Add(new BackfillDay(day, $"{retry.Why}; после {MaxFetchFailures} неудач подряд — только по кнопке «Проверить полноту»"));
+                    continue;
+                }
+
+                if (retry.At > now)
+                {
+                    days.Add(new BackfillDay(day, $"{retry.Why}; повтор около {Local(retry.At)}"));
+                    continue;
+                }
             }
 
             if (state.LimitedUntil > now)
@@ -190,7 +210,19 @@ public sealed class ArchiveBackfill : IDisposable
             if (downloaded) await Task.Delay(_pause, cancel).ConfigureAwait(false);
             downloaded = true;
             progress?.Report($"{day:dd.MM}: скачиваю архив биржи…");
-            var (fetch, archive) = await ArchiveFetcher.DownloadAsync(spec, day, _downloader, TempPath(_dataRoot), cancel).ConfigureAwait(false);
+            ArchiveFetch fetch;
+            DownloadedArchive? archive;
+            try
+            {
+                (fetch, archive) = await ArchiveFetcher.DownloadAsync(spec, day, _downloader, TempPath(_dataRoot), cancel).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException and not OutOfMemoryException)
+            {
+                // Временный файл занят (антивирус), нет прав… — этот день позже, остальные дни сверяются дальше.
+                days.Add(new BackfillDay(day, Later(state, day, today, _utcNow(), "архив не скачался: " + exception.Message, notPublished: false)));
+                continue;
+            }
+
             now = _utcNow();
             if (fetch.State == ArchiveFetchState.Limited)
             {
@@ -222,14 +254,29 @@ public sealed class ArchiveBackfill : IDisposable
                     }
 
                     progress?.Report($"{day:dd.MM}: сверяю с архивом…");
-                    mark = await Task.Run(() => CheckDay(_dataRoot, _reports, spec, day, archive, now, cancel), cancel).ConfigureAwait(false);
+                    mark = await Task.Run(() => CheckDay(_dataRoot, _reports, spec, day, archive, now, _setAside, cancel), cancel).ConfigureAwait(false);
                 }
                 finally
                 {
                     _gate.Release();
                 }
 
-                state.Retry.Remove(day);
+                // Сверен — повторов не нужно; проблема — следующая попытка через час, потом реже: три неудачи подряд
+                // (после них день только по кнопке) не набираются за пару часов временной помехи.
+                if (mark.Problem is null)
+                {
+                    state.Retry.Remove(day);
+                }
+                else
+                {
+                    if (state.Retry.TryGetValue(day, out var previous))
+                    {
+                        previous.Failures = 0; // архив скачался: счёт неудачных скачиваний подряд — заново
+                        state.Retry[day] = previous;
+                    }
+
+                    Later(state, day, today, _utcNow(), "прошлая сверка: " + mark.Problem, notPublished: false, countFetch: false);
+                }
                 marks = [.. marks, mark];
                 WriteDailySummary(day);
                 days.Add(new BackfillDay(day, Describe(mark), mark));
@@ -260,11 +307,14 @@ public sealed class ArchiveBackfill : IDisposable
         return TimeSpan.FromHours(Math.Min(hours, RetryLongest.TotalHours));
     }
 
-    private static string Later(VenueState state, DateOnly day, DateOnly today, DateTime now, string why, bool notPublished)
+    /// <param name="countFetch">Считать ли неудачу к <see cref="MaxFetchFailures"/> (404 и проблема сверки — не считаются).</param>
+    private static string Later(VenueState state, DateOnly day, DateOnly today, DateTime now, string why, bool notPublished, bool countFetch = true)
     {
-        var failures = (state.Retry.TryGetValue(day, out var previous) ? previous.Failures : 0) + 1;
-        var at = now + RetryDelay(day, today, failures, notPublished);
-        state.Retry[day] = (at, why, failures);
+        var previous = state.Retry.TryGetValue(day, out var p) ? p : default;
+        var attempts = notPublished ? 0 : previous.Attempts + 1; // 404 не копит задержку для настоящих сбоев
+        var failures = notPublished || !countFetch ? previous.Failures : previous.Failures + 1;
+        var at = now + RetryDelay(day, today, Math.Max(1, attempts), notPublished);
+        state.Retry[day] = (at, why, failures, attempts);
         return $"{why}; повтор около {Local(at)}";
     }
 
@@ -355,10 +405,18 @@ public sealed class ArchiveBackfill : IDisposable
     /// подробный отчёт. Проблема (испорчен наш файл, архив не разобран) — отметка с причиной и без дозаполнения.
     /// </summary>
     public static CompletenessMark CheckDay(string dataRoot, string reportDirectory, InstrumentSpec spec, DateOnly day, DownloadedArchive archive, DateTime utcNow, CancellationToken cancel = default)
+        => CheckDay(dataRoot, reportDirectory, spec, day, archive, utcNow, null, cancel);
+
+    /// <inheritdoc cref="CheckDay(string, string, InstrumentSpec, DateOnly, DownloadedArchive, DateTime, CancellationToken)"/>
+    /// <param name="setAside">Вызывается с путём файла дозаполнения (от папки данных), который сейчас будет заменён новым:
+    /// каталог должен его забыть.</param>
+    public static CompletenessMark CheckDay(string dataRoot, string reportDirectory, InstrumentSpec spec, DateOnly day, DownloadedArchive archive, DateTime utcNow, Action<string>? setAside, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(archive);
         var id = spec.Id;
+        // Архив с контрольной суммой биржи (Binance) уже проверен целиком: края дня у него — настоящие (сбой биржи), а не обрезка.
+        var checksummed = TradeArchives.ChecksumUri(id, day) is not null;
         var variant = VariantOf(id);
         utcNow = new DateTime(utcNow.Ticks - (utcNow.Ticks % TimeSpan.TicksPerMillisecond), DateTimeKind.Utc); // как в completeness.jsonl
         var recordedPath = TradeDay.RecordedPath(dataRoot, id, day, variant);
@@ -382,13 +440,21 @@ public sealed class ArchiveBackfill : IDisposable
             return Finish(dataRoot, id, mark with { Problem = $"наш файл сделок дня повреждён ({damaged}) — сверка и дозаполнение отложены" }, fillPath);
         }
 
-        // Дозаполнение — наше, его можно собрать заново из архива: испорченное откладывается как .bad (не удаляется).
+        // Дозаполнение — наше, его можно собрать заново из архива: испорченное сверяется без него и заменяется новым только
+        // перед записью нового (откладывается как .bad, не удаляется). Не вышло — остаётся на месте, причина в отметке.
         string? note = null;
-        if (File.Exists(fillPath) && Damaged(fillPath) is { } fillDamaged)
+        Action? replace = null;
+        var rebuild = File.Exists(fillPath) && Damaged(fillPath) is { } fillDamaged ? fillDamaged : null;
+        if (rebuild is not null)
         {
             var bad = File.Exists(fillPath + ".bad") ? $"{fillPath}.bad-{utcNow:yyyyMMddHHmmss}" : fillPath + ".bad";
-            File.Move(fillPath, bad);
-            note = $"файл дозаполнения был повреждён ({fillDamaged}), отложен как {Path.GetFileName(bad)} и собран заново";
+            note = $"файл дозаполнения повреждён ({rebuild})";
+            replace = () =>
+            {
+                setAside?.Invoke(Relative(dataRoot, fillPath)); // каталог забывает образец SHA-256 старого файла
+                File.Move(fillPath, bad);
+                note = $"файл дозаполнения был повреждён ({rebuild}) и отложен как {Path.GetFileName(bad)}";
+            };
         }
 
         CompletenessResult result;
@@ -400,12 +466,12 @@ public sealed class ArchiveBackfill : IDisposable
             var marks = QualityMarks(dataRoot, spec, day);
             try
             {
-                (result, stats, span, filled) = Reconcile(dataRoot, spec, day, variant, archive, marks, Completeness.WindowUs, cancel);
+                (result, stats, span, filled) = Reconcile(dataRoot, spec, day, variant, archive, marks, Completeness.WindowUs, checksummed, replace, cancel);
             }
             catch (ArchiveOrderException)
             {
                 // Запись или архив не по порядку больше чем на окно (догрузка после долгого обрыва): весь день в памяти.
-                (result, stats, span, filled) = Reconcile(dataRoot, spec, day, variant, archive, marks, Completeness.WholeDay, cancel);
+                (result, stats, span, filled) = Reconcile(dataRoot, spec, day, variant, archive, marks, Completeness.WholeDay, checksummed, replace, cancel);
             }
         }
         catch (Exception exception) when (exception is not OperationCanceledException and not OutOfMemoryException)
@@ -415,7 +481,8 @@ public sealed class ArchiveBackfill : IDisposable
             return Finish(dataRoot, id, mark with { Problem = $"сверка не удалась: {exception.Message}" + (note is null ? string.Empty : "; " + note) }, fillPath);
         }
 
-        var problem = ArchiveProblem(stats, result, span);
+        var problem = ArchiveProblem(stats, result, checksummed ? null : span);
+        if (problem is not null && rebuild is not null) problem += $"; {note} — оставлен как есть до удачной сверки";
         result = result with
         {
             Filled = filled,
@@ -512,8 +579,10 @@ public sealed class ArchiveBackfill : IDisposable
     /// Одна сверка: сделки архива, которых нет ни в записи, ни в прежнем дозаполнении, копятся во временном файле и
     /// становятся дозаполнением, только если архив разобран (не больше 0,1 % строк в неверном формате).
     /// </summary>
+    /// <param name="replace">Не <see langword="null"/> — прежнее дозаполнение испорчено: сверка идёт без него, а перед записью
+    /// нового оно откладывается (действие вызывается только если новое будет записано).</param>
     private static (CompletenessResult Result, ArchiveParseStats Stats, (long First, long Last)? Span, long Filled) Reconcile(
-        string dataRoot, InstrumentSpec spec, DateOnly day, string variant, DownloadedArchive archive, IReadOnlyList<MarkInterval> marks, long windowUs, CancellationToken cancel)
+        string dataRoot, InstrumentSpec spec, DateOnly day, string variant, DownloadedArchive archive, IReadOnlyList<MarkInterval> marks, long windowUs, bool checksummed, Action? replace, CancellationToken cancel)
     {
         var id = spec.Id;
         var stats = new ArchiveParseStats();
@@ -530,24 +599,25 @@ public sealed class ArchiveBackfill : IDisposable
                 last = Math.Max(last, t.TimeUs);
                 return t;
             });
-            result = Completeness.Reconcile(spec, day, trades, stats, Ours(dataRoot, id, day, variant), marks, sink.Add, windowUs, archive.Source.ToString(), archive.Check);
+            result = Completeness.Reconcile(spec, day, trades, stats, Ours(dataRoot, id, day, variant, withFill: replace is null), marks, sink.Add, windowUs, archive.Source.ToString(), archive.Check);
         }
 
         (long, long)? span = first <= last ? (first, last) : null;
         sink.Flush();
-        if (ArchiveProblem(stats, result, span) is not null) return (result, stats, span, 0); // временный файл удалит Dispose
+        if (ArchiveProblem(stats, result, checksummed ? null : span) is not null) return (result, stats, span, 0); // временный файл удалит Dispose
         cancel.ThrowIfCancellationRequested();
+        replace?.Invoke();
         var commit = writer.Commit();
         return (result, stats, span, commit.Records);
     }
 
     /// <summary>Наши сделки дня для сверки: запись и прежнее дозаполнение одним потоком по времени.</summary>
-    private static IEnumerable<OurTrade> Ours(string dataRoot, InstrumentId id, DateOnly day, string variant)
+    private static IEnumerable<OurTrade> Ours(string dataRoot, InstrumentId id, DateOnly day, string variant, bool withFill)
     {
         var recorded = TradeDay.RecordedPath(dataRoot, id, day, variant);
         var fill = TradeDay.ArchivePath(dataRoot, id, day, variant);
         var a = File.Exists(recorded) ? SegmentReader.ReadTrades(recorded) : [];
-        var b = File.Exists(fill) ? SegmentReader.ReadTrades(fill) : [];
+        var b = withFill && File.Exists(fill) ? SegmentReader.ReadTrades(fill) : [];
         foreach (var trade in TradeDay.Interleave(a, b))
         {
             if (OurTrade.TryFrom(id.Venue, trade, out var ours)) yield return ours;
