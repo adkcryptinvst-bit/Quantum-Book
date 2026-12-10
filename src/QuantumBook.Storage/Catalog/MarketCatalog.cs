@@ -397,10 +397,7 @@ public sealed class MarketCatalog : IDisposable
         var removed = 0;
         foreach (var path in known.Keys.Where(p => !seen.Contains(p)).ToList())
         {
-            using var transaction = _connection.BeginTransaction();
-            Execute(_connection, "DELETE FROM files WHERE path = $p;", transaction, ("$p", path));
-            Execute(_connection, "DELETE FROM gaps WHERE path = $p;", transaction, ("$p", path));
-            transaction.Commit();
+            Forget(path);
             removed++;
         }
 
@@ -510,8 +507,10 @@ public sealed class MarketCatalog : IDisposable
             if (gapProblem is not null) problem = problem is null ? gapProblem : $"{problem}; {gapProblem}";
         }
 
+        // Дозаполнение из архива биржи (trade-agg.archive.qbt): вариант потока тот же, источник — архив.
+        var source = SegmentFormat.IsArchiveVariant(place.Variant, out var variant) ? CatalogSource.Archive : CatalogSource.Recorded;
         var entry = new CatalogFile(
-            relative, place.Kind, place.Instrument, place.Day, place.Variant, CatalogSource.Recorded,
+            relative, place.Kind, place.Instrument, place.Day, variant, source,
             bytes, modified, blocks, records, valid, first, last, problem, closed, sha, now, head, shaBytes);
         Save(entry, gaps);
         return entry;
@@ -970,7 +969,7 @@ public sealed class MarketCatalog : IDisposable
             "fixtures" => CatalogCategory.Fixtures,
             "tmp" => CatalogCategory.Temp,
             ".rebuild" => CatalogCategory.Rebuild,
-            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName || name == RemovalHistory.FileName) => CatalogCategory.Instruments,
+            _ when parts.Length == 4 && (name == "instrument.json" || name == SpecHistory.FileName || name == RemovalHistory.FileName || name == CompletenessLog.FileName) => CatalogCategory.Instruments,
             _ when parts.Length == 4 && name == "rebuild.json" => CatalogCategory.Rebuild,
             _ => CatalogCategory.Other,
         };
@@ -1002,6 +1001,21 @@ public sealed class MarketCatalog : IDisposable
         using var command = Command(connection, sql, transaction, parameters);
         var value = command.ExecuteScalar();
         return value is DBNull ? null : value;
+    }
+
+    /// <summary>
+    /// Забыть файл (путь от папки данных, разделитель <c>/</c>): строки <c>files</c> и <c>gaps</c>. Для файла, который
+    /// программа сама заменила новым под тем же именем (испорченное дозаполнение из архива отложено как <c>.bad</c> и
+    /// собрано заново): иначе каталог сравнивал бы новый файл с образцом SHA-256 старого и видел подмену. Вызывать под
+    /// тем же замком, что и проверку каталога.
+    /// </summary>
+    public void Forget(string relativePath)
+    {
+        ArgumentNullException.ThrowIfNull(relativePath);
+        using var transaction = _connection.BeginTransaction();
+        Execute(_connection, "DELETE FROM files WHERE path = $p;", transaction, ("$p", relativePath));
+        Execute(_connection, "DELETE FROM gaps WHERE path = $p;", transaction, ("$p", relativePath));
+        transaction.Commit();
     }
 
     public void Dispose()

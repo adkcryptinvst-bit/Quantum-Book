@@ -407,6 +407,7 @@ internal sealed class DiagnosticsViewModel : ObservableObject, IDisposable
         }
 
         if (venue.Rebuild is { Length: > 0 } rebuild) journalText += "\n" + char.ToUpper(rebuild[0], Format.Russian) + rebuild[1..];
+        if (venue.Completeness is { Length: > 0 } completeness) journalText += "\n" + char.ToUpper(completeness[0], Format.Russian) + completeness[1..];
         if (venue.Session is not { } session)
         {
             return new VenueRow($"{venue.Name} · {venue.Instrument}", venue.Startup ?? "запуск…", string.Empty, string.Empty, journalText, []);

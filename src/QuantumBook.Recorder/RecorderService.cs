@@ -166,16 +166,15 @@ public sealed class RecorderService : IRecorderHandler, IDisposable
     {
         var dayProgress = new Progress<string>(message => progress.Report($"Полнота за {day:yyyy-MM-dd}: {message}"));
         var results = await _host.CheckCompletenessAsync(day, dayProgress).ConfigureAwait(false);
-        var lines = results.Select(r => r.Run switch
+        var lines = results.Select(r => r.Pass?.Days.FirstOrDefault(d => d.Day == day) switch
         {
-            null => $"{r.Venue.Name}: {r.Problem}",
-            { Result: { } result, ReportPath: { } path } =>
-                $"{r.Venue.Name}: за день {RecorderText.Percent(result.DayPercent)} %"
-                + (result.RecordingPercent is { } p ? $", пока шла запись {RecorderText.Percent(p)} %" : string.Empty)
-                + $" · нет у нас {RecorderText.Number(result.Missing)} из {RecorderText.Number(result.ArchiveTrades)} · отчёт: {path}",
-            { Fetch: var fetch } => $"{r.Venue.Name}: {fetch.Message}",
+            _ when r.Pass is null => $"{r.Venue.Name}: {r.Problem}",
+            { Mark: { } mark } => $"{r.Venue.Name}: {ArchiveBackfill.Describe(mark)}",
+            { } waiting => $"{r.Venue.Name}: {waiting.Text}",
+            null => $"{r.Venue.Name}: " + (r.Pass.Stopped ?? "нечего сверять (нет записи за этот день)"),
         });
-        return string.Join("\n", lines);
+        var summary = ArchiveBackfill.SummaryPath(Path.Combine(_host.LogsDirectory, "reports"), day);
+        return string.Join("\n", lines) + (File.Exists(summary) ? "\nОтчёт: " + summary : string.Empty);
     }
 
     private async Task<string> CheckStorageAsync(IProgress<string> progress, CancellationToken cancel)
@@ -342,7 +341,7 @@ public static class SnapshotBuilder
                 s.Latest is { } frame ? Frame(frame) : null);
         }
 
-        return new VenueSnapshot(venue.Name, venue.Id.ToString(), venue.Id.Symbol, venue.Startup, venue.Journal.Status, session, venue.Store.Status, venue.Rebuild);
+        return new VenueSnapshot(venue.Name, venue.Id.ToString(), venue.Id.Symbol, venue.Startup, venue.Journal.Status, session, venue.Store.Status, venue.Rebuild, venue.Completeness);
     }
 
     private static FrameSnapshot Frame(InstrumentFrame frame) => new(

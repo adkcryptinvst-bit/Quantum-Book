@@ -47,6 +47,26 @@ public static class SegmentFormat
     /// </summary>
     public static string TradeVariant(bool aggregate) => aggregate ? "agg" : "raw";
 
+    /// <summary>Окончание варианта у файла дозаполнения из архива биржи: <c>trade-agg.archive.qbt</c> рядом с <c>trade-agg.qbt</c>.</summary>
+    public const string ArchiveSuffix = ".archive";
+
+    /// <summary>Вариант файла дозаполнения сделок из архива биржи (план 4А.8).</summary>
+    public static string ArchiveVariant(string variant) => variant + ArchiveSuffix;
+
+    /// <summary>Файл дозаполнения из архива: вариант кончается на <see cref="ArchiveSuffix"/>; <paramref name="baseVariant"/> — вариант потока.</summary>
+    public static bool IsArchiveVariant(string variant, out string baseVariant)
+    {
+        ArgumentNullException.ThrowIfNull(variant);
+        if (variant.Length > ArchiveSuffix.Length && variant.EndsWith(ArchiveSuffix, StringComparison.Ordinal))
+        {
+            baseVariant = variant[..^ArchiveSuffix.Length];
+            return true;
+        }
+
+        baseVariant = variant;
+        return false;
+    }
+
     /// <summary>Имя файла: <c>trade-agg.qbt</c>, <c>book-diff.qbb</c>, <c>events.qbm</c>.</summary>
     public static string FileName(SegmentKind kind, string variant) => kind switch
     {

@@ -176,7 +176,16 @@ public static class JournalRebuild
         return settled;
     }
 
-    private static bool IsSegment(string path) => path.EndsWith(".qbt", StringComparison.Ordinal) || path.EndsWith(".qbb", StringComparison.Ordinal) || path.EndsWith(".qbm", StringComparison.Ordinal);
+    /// <summary>
+    /// Файл записи дня. Дозаполнение из архива биржи (<c>trade-agg.archive.qbt</c>, план 4А.8) — не запись: оно начинается
+    /// с первой недостающей сделки, а не с начала сессии, и не должно ни откладывать пересборку, ни делать день «неполным».
+    /// </summary>
+    private static bool IsSegment(string path)
+    {
+        if (!(path.EndsWith(".qbt", StringComparison.Ordinal) || path.EndsWith(".qbb", StringComparison.Ordinal) || path.EndsWith(".qbm", StringComparison.Ordinal))) return false;
+        var name = Path.GetFileNameWithoutExtension(path);
+        return !name.EndsWith(SegmentFormat.ArchiveSuffix, StringComparison.Ordinal);
+    }
 
     /// <summary>Время получения первой записи файла (у живой записи — начало её сессии в этот день).</summary>
     private static long? FirstRecvUs(string file)
